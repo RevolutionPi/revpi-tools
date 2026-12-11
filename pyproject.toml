@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: 2026 KUNBUS GmbH
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+[tool.black]
+line-length = 100
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"  # Debian Bookworm
+lint.select = [
+    "ANN", # flake8-annotations
+    "B",   # flake8-bugbear
+    "D",   # pydocstyle
+    "E",   # pycodestyle
+    "F",   # Pyflakes
+    "Q",   # flake8-quotes
+]
+lint.ignore = [
+    "D203",   # incompatible with D211
+    "D213",   # incompatible with D212
+    "D107",   # undocumented-public-init
+]
+
+[tool.lint.mccabe]
+max-complexity = 10
+
+[tool.pytest.ini_options]
+pythonpath = ["src/"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"

@@ -2,31 +2,33 @@
 #
 # SPDX-License-Identifier: MIT
 #
-# SPDX-FileCopyrightText: 2019-2022 KUNBUS GmbH
+# SPDX-FileCopyrightText: 2019-2026 KUNBUS GmbH
 
-# enable relay watchdog on RevPi Connect
+"""Enable the relay watchdog on a RevPi Connect."""
 
 import ftdi1 as ftdi
 import os
 
-def main():
+
+def main() -> None:
+    """Drive CBUS[0] low via the FTDI CBUS bit-bang mode and rebind ftdi_sio."""
     with open("/sys/bus/usb/devices/1-1.5.2/devnum", "r") as f:
         devnum = f.read()
 
     context = ftdi.new()
     if context == 0:
-        print('new failed')
+        print("new failed")
         os._exit(1)
 
     ret = ftdi.usb_open_string(context, "d:1/" + devnum)
     if ret != 0:
-        print('open failed: %d' % ret)
+        print("open failed: %d" % ret)
         os._exit(1)
 
     # 0xf0 = all four CBUS pins are outputs, CBUS[0] is driven low
-    ret = ftdi.set_bitmode(context, 0xf0, 0x20)
+    ret = ftdi.set_bitmode(context, 0xF0, 0x20)
     if ret != 0:
-        print('set_bitmode failed: %d' % ret)
+        print("set_bitmode failed: %d" % ret)
         os._exit(1)
 
     ftdi.usb_close(context)
@@ -35,5 +37,6 @@ def main():
     # rebind ftdi_sio driver, it was unbound when the device was opened above
     with open("/sys/bus/usb/drivers/ftdi_sio/bind", "w") as f:
         f.write("1-1.5.2:1.0")
+
 
 main()
