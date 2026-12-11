@@ -6,6 +6,11 @@ install(PROGRAMS revpi-config
   DESTINATION ${CMAKE_INSTALL_BINDIR}/
 )
 
+install(FILES revpi-config.bash-completion
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/bash-completion/completions/
+  RENAME revpi-config
+)
+
 set(MAN_PAGE_1 revpi-config.1)
 
 add_custom_target(

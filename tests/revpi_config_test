@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -775,6 +776,84 @@ class UsageTest(unittest.TestCase):
         names = rc_mod.FeatureName
         self.assertEqual(rc_mod.FEATURES[names.PIMODBUS_MASTER].unit, "pimodbus-client")
         self.assertEqual(rc_mod.FEATURES[names.PIMODBUS_SLAVE].unit, "pimodbus-server")
+
+
+def find_completion() -> Path | None:
+    """Return the bash completion file next to the test or in the source tree."""
+    name = "revpi-config.bash-completion"
+    return next(
+        (p for p in (HERE / name, HERE.parent / "revpi-config" / name) if p.is_file()), None
+    )
+
+
+BASH = shutil.which("bash")
+COMPLETION = find_completion()
+
+
+@unittest.skipUnless(BASH and COMPLETION, "bash or the completion file is missing")
+class BashCompletionTest(unittest.TestCase):
+    """Bash completion offers exactly what revpi-config accepts."""
+
+    ACTIONS = sorted(str(a) for a in rc_mod.Action)
+    FEATURES = sorted(str(f) for f in rc_mod.FeatureName if f not in rc_mod.LEGACY_FEATURE_NAMES)
+
+    def complete(self, *words: str) -> list[str]:
+        """Complete the last of *words* and return the sorted candidates."""
+        script = (
+            'source "$1"; shift\n'
+            'COMP_WORDS=(revpi-config "$@"); COMP_CWORD=$#\n'
+            "_revpi_config\n"
+            'printf "%s\\n" "${COMPREPLY[@]}"\n'
+        )
+        out = subprocess.run(
+            [BASH, "--norc", "--noprofile", "-c", script, "bash", str(COMPLETION), *words],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        return sorted(line for line in out.splitlines() if line)
+
+    def test_registered(self) -> None:
+        """Sourcing the file registers the completion for revpi-config."""
+        out = subprocess.run(
+            [BASH, "--norc", "--noprofile", "-c", 'source "$1"; complete -p revpi-config']
+            + ["bash", str(COMPLETION)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertEqual(out.strip(), "complete -F _revpi_config revpi-config")
+
+    def test_actions(self) -> None:
+        """The first word completes to all actions."""
+        self.assertEqual(self.complete(""), self.ACTIONS)
+
+    def test_action_prefix(self) -> None:
+        """A prefix narrows the actions."""
+        self.assertEqual(self.complete("avail"), ["available", "availstat"])
+        self.assertEqual(self.complete("x"), [])
+
+    def test_features(self) -> None:
+        """Every action is followed by all feature names except the legacy ones."""
+        for action in self.ACTIONS:
+            with self.subTest(action=action):
+                self.assertEqual(self.complete(action, ""), self.FEATURES)
+
+    def test_feature_prefix(self) -> None:
+        """A prefix narrows the features."""
+        self.assertEqual(
+            self.complete("status", "pimodbus-"),
+            ["pimodbus-client", "pimodbus-server"],
+        )
+
+    def test_multiple_features(self) -> None:
+        """Features already on the line are not offered again."""
+        expected = [f for f in self.FEATURES if f not in ("ssh", "gui")]
+        self.assertEqual(self.complete("status", "ssh", "gui", ""), expected)
+
+    def test_unknown_action(self) -> None:
+        """Nothing is offered after an unknown action."""
+        self.assertEqual(self.complete("start", ""), [])
 
 
 if __name__ == "__main__":

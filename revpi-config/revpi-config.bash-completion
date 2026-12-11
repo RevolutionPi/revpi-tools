@@ -1,0 +1,41 @@
+# shellcheck shell=bash
+#
+# SPDX-FileCopyrightText: 2026 KUNBUS GmbH
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Bash completion for revpi-config(1)
+
+_revpi_config() {
+	local cur=${COMP_WORDS[COMP_CWORD]}
+	local actions="enable disable status available availstat"
+	# The legacy names pimodbus-master and pimodbus-slave are left out on purpose.
+	local features="gui revpi-con-can var-log.mount dphys-swapfile teamviewer-revpi
+		pimodbus-client pimodbus-server
+		systemd-timesyncd ssh logi-rts nodered noderedrevpinodes-server
+		revpipyload avahi bluetooth ieee80211 external-antenna"
+	local word i
+
+	COMPREPLY=()
+
+	if ((COMP_CWORD == 1)); then
+		for word in $actions; do
+			[[ $word == "$cur"* ]] && COMPREPLY+=("$word")
+		done
+		return 0
+	fi
+
+	# Features only follow a valid action.
+	[[ " $actions " == *" ${COMP_WORDS[1]} "* ]] || return 0
+
+	# Several features may be given; offer those not on the line yet.
+	for word in $features; do
+		for ((i = 2; i < COMP_CWORD; i++)); do
+			[[ ${COMP_WORDS[i]} == "$word" ]] && continue 2
+		done
+		[[ $word == "$cur"* ]] && COMPREPLY+=("$word")
+	done
+	return 0
+}
+
+complete -F _revpi_config revpi-config

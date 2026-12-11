@@ -16,5 +16,10 @@ foreach(file IN LISTS copy_files)
 endforeach()
 
 configure_file(${PROJECT_SOURCE_DIR}/revpi-config/revpi-config revpi-config COPYONLY)
+configure_file(
+	${PROJECT_SOURCE_DIR}/revpi-config/revpi-config.bash-completion
+	revpi-config.bash-completion
+	COPYONLY
+)
 
 add_subdirectory(bin)
