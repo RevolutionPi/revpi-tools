@@ -69,6 +69,22 @@ The line is terminated by a newline after the last feature.
 If the command or a feature name is not known, a usage message is written to
 standard output and the exit status is 0.
 
+# SIGNALS
+
+A feature is never interrupted halfway, because that could leave the system in
+an inconsistent state, e.g. a service enabled but not started.
+
+*SIGINT* (Ctrl+C)
+	Programs started by *revpi-config* ignore it. The current feature is
+	completed, the remaining features are skipped and *revpi-config*
+	terminates by SIGINT. A password prompt of polkit can still be cancelled;
+	the step that needed it then fails.
+
+*SIGPIPE*
+	If standard output or standard error is closed, e.g. the reading end of a
+	pipe, further output is discarded. The current feature is completed, the
+	remaining features are skipped and *revpi-config* terminates by SIGPIPE.
+
 # SUPPORTED FEATURES
 
 ## gui

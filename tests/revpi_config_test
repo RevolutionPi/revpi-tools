@@ -19,6 +19,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -760,6 +761,85 @@ class AtomicWriteTest(unittest.TestCase):
         ):
             self.assertTrue(rc_mod.update_config(rc_mod.ANT_PATTERNS, b"dtparam=ant2\n"))
         write.assert_not_called()
+
+
+class InterruptingSystem(FakeSystem):
+    """Fake system on which Ctrl+C is pressed while `systemctl enable` runs."""
+
+    def run(
+        self, cmd: Sequence[str], output: rc_mod.Output = rc_mod.Output.PASS
+    ) -> rc_mod.CommandResult:
+        """Deliver SIGINT to revpi-config during the first `systemctl enable`."""
+        if list(cmd[:2]) == [SYSTEMCTL, "enable"]:
+            rc_mod.defer_sigint(signal.SIGINT, None)
+        return super().run(cmd, output)
+
+
+class SignalTest(SysrootTestCase):
+    """SIGINT and a closed pipe never interrupt a feature halfway."""
+
+    def setUp(self) -> None:
+        """Start without a pending signal."""
+        super().setUp()
+        rc_mod.Pending.signum = None
+        self.addCleanup(setattr, rc_mod.Pending, "signum", None)
+
+    def test_sigint_finishes_current_feature(self) -> None:
+        """Ctrl+C completes the current feature and skips the remaining ones."""
+        out, err, code = self.invoke("enable", "ssh", "revpipyload", system=InterruptingSystem())
+        self.assertEqual((out, code), ("0 \n", 0))
+        self.assertIn("interrupted, skipped: revpipyload", err)
+        self.assertIs(rc_mod.Pending.signum, signal.SIGINT)
+        self.assertIn([SYSTEMCTL, "start", "ssh"], self.system.commands)
+        self.assertFalse([c for c in self.system.commands if "revpipyload" in c])
+
+    def test_sigint_on_last_feature(self) -> None:
+        """Ctrl+C on the last feature only finishes it, without a message."""
+        out, err, code = self.invoke("enable", "ssh", system=InterruptingSystem())
+        self.assertEqual((out, err, code), ("0 \n", "", 0))
+        self.assertIs(rc_mod.Pending.signum, signal.SIGINT)
+
+    def test_children_ignore_sigint(self) -> None:
+        """Child programs are started with SIGINT ignored."""
+        proc = mock.Mock(returncode=0, stdout=None)
+        with mock.patch.object(rc_mod.subprocess, "run", return_value=proc) as run:
+            rc_mod.run(["/bin/true"])
+        preexec = run.call_args.kwargs["preexec_fn"]
+        previous = signal.getsignal(signal.SIGINT)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        preexec()
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+
+    def test_broken_pipe_is_deferred(self) -> None:
+        """Writing to a closed pipe raises nothing and leaves SIGPIPE pending."""
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        with os.fdopen(write_fd, "w") as stream:
+            rc_mod.write(stream, "0 ")
+            rc_mod.write(stream, "1 \n")
+        self.assertIs(rc_mod.Pending.signum, signal.SIGPIPE)
+
+    def test_first_signal_wins(self) -> None:
+        """A later signal does not replace the pending one."""
+        rc_mod.defer_sigint(signal.SIGINT, None)
+        rc_mod.Pending.set(signal.SIGPIPE)
+        self.assertIs(rc_mod.Pending.signum, signal.SIGINT)
+
+    def test_closed_stdout_terminates_by_sigpipe(self) -> None:
+        """With stdout closed, the script ends by SIGPIPE without a traceback."""
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            proc = subprocess.run(
+                [sys.executable, rc_mod.__file__, "unknown-command"],
+                stdout=write_fd,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        finally:
+            os.close(write_fd)
+        self.assertEqual(proc.returncode, -signal.SIGPIPE)
+        self.assertEqual(proc.stderr, b"")
 
 
 class UsageTest(unittest.TestCase):

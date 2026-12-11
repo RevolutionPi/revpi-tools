@@ -11,6 +11,7 @@ import errno
 import glob
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import Enum, IntEnum, StrEnum, auto
 from pathlib import Path
+from typing import NoReturn, TextIO
 
 SYSROOT = Path("/")
 """Root for all system files; replaced by the test suite."""
@@ -170,20 +172,69 @@ def config_path() -> Path:
     return sysfile("boot/firmware/config.txt")
 
 
+class Pending:
+    """Signal that ends revpi-config as soon as the current feature is done.
+
+    Interrupting a feature halfway could leave the system in an inconsistent
+    state, e.g. a service enabled but not started. So SIGINT (Ctrl+C) and a
+    closed stdout or stderr (SIGPIPE) only stop revpi-config between features.
+    """
+
+    signum: signal.Signals | None = None
+
+    @classmethod
+    def set(cls, signum: signal.Signals) -> None:
+        """Remember *signum* unless an earlier signal is already pending."""
+        if cls.signum is None:
+            cls.signum = signum
+
+
+def defer_sigint(signum: int, frame: object) -> None:
+    """Handle SIGINT by remembering it until the current feature is done."""
+    Pending.set(signal.SIGINT)
+
+
+def terminate_by(signum: signal.Signals) -> NoReturn:
+    """Terminate by *signum* like the original, so that callers see the signal."""
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+    sys.exit(128 + signum)  # not reached
+
+
+def write(stream: TextIO, text: str) -> None:
+    """Write *text* to *stream* immediately so that child output keeps its order.
+
+    A closed pipe does not abort the current feature: the stream is redirected
+    to /dev/null (also for child programs) and SIGPIPE is left pending.
+    """
+    try:
+        stream.write(text)
+        stream.flush()
+    except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, stream.fileno())
+        os.close(devnull)
+        Pending.set(signal.SIGPIPE)
+
+
 def emit(text: str) -> None:
-    """Write to stdout immediately so that child output keeps its order."""
-    sys.stdout.write(text)
-    sys.stdout.flush()
+    """Write *text* to stdout immediately."""
+    write(sys.stdout, text)
 
 
 def warn(message: str) -> None:
     """Print *message* on stderr."""
-    print(f"revpi-config: {message}", file=sys.stderr, flush=True)
+    write(sys.stderr, f"revpi-config: {message}\n")
+
+
+def _child_ignores_sigint() -> None:
+    """Keep Ctrl+C from interrupting a child program halfway (runs before exec)."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 
 def run(cmd: Sequence[str], output: Output = Output.PASS) -> CommandResult:
     """Run an external program and return its exit code like a shell would."""
-    sys.stdout.flush()
+    emit("")  # flush
     kwargs: dict = {}
     match output:
         case Output.STDOUT:
@@ -193,7 +244,9 @@ def run(cmd: Sequence[str], output: Output = Output.PASS) -> CommandResult:
         case Output.DISCARD:
             kwargs.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        proc = subprocess.run(list(cmd), env=CHILD_ENV, check=False, **kwargs)
+        proc = subprocess.run(
+            list(cmd), env=CHILD_ENV, check=False, preexec_fn=_child_ignores_sigint, **kwargs
+        )
     except FileNotFoundError:
         warn(f"{cmd[0]}: command not found")
         return CommandResult(127)
@@ -349,10 +402,9 @@ def board_type() -> int | None:
             fields.append(parts[1] if len(parts) > 1 else line)
     code = b"\n".join(fields).rstrip(b"\n")
     if not code:
-        print(
-            "Unable to determine board revision code. Not running on a RevPi? Aborting.",
-            file=sys.stderr,
-            flush=True,
+        write(
+            sys.stderr,
+            "Unable to determine board revision code. Not running on a RevPi? Aborting.\n",
         )
         raise BoardRevisionError
     if not re.fullmatch(rb"[0-9a-fA-F]+", code):
@@ -780,13 +832,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         action = Action(args[1])
     except (IndexError, ValueError):
         return usage(prog)
+    names = args[2:]
     try:
-        for name in args[2:]:
+        for i, name in enumerate(names):
             try:
                 feature = FEATURES[FeatureName(name)]
             except ValueError:
                 return usage(prog)
             emit(f"{feature.run(action, name)} ")
+            if Pending.signum is not None:
+                emit("\n")
+                if skipped := names[i + 1 :]:
+                    reason = "interrupted" if Pending.signum is signal.SIGINT else "output closed"
+                    warn(f"{reason}, skipped: {' '.join(skipped)}")
+                return 0
         emit("\n")
     except BoardRevisionError:
         return 1
@@ -794,4 +853,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    signal.signal(signal.SIGINT, defer_sigint)
+    rc = main()
+    if Pending.signum is not None:
+        terminate_by(Pending.signum)
+    sys.exit(rc)
