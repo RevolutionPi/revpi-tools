@@ -8,6 +8,7 @@ line-length = 100
 [tool.ruff]
 line-length = 100
 target-version = "py311"  # Debian Bookworm
+extend-include = ["revpi-config/revpi-config", "tests/revpi_config_test"]
 lint.select = [
     "ANN", # flake8-annotations
     "B",   # flake8-bugbear

@@ -1,496 +1,765 @@
-#!/bin/bash
+#!/usr/bin/python3
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# SPDX-FileCopyrightText: 2016-2023 KUNBUS GmbH
+# SPDX-FileCopyrightText: 2016-2026 KUNBUS GmbH
+"""Enable, disable and query features of a Revolution Pi."""
+
+from __future__ import annotations
+
+import errno
+import glob
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from abc import ABC, abstractmethod
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from enum import Enum, IntEnum, StrEnum, auto
+from pathlib import Path
+
+SYSROOT = Path("/")
+"""Root for all system files; replaced by the test suite."""
+
+SYSTEMCTL = "/bin/systemctl"
+DTOVERLAY = "/usr/bin/dtoverlay"
+DPHYS_SWAPFILE = "/sbin/dphys-swapfile"
+NMCLI = "nmcli"
+RFKILL = "rfkill"
+
+# The original resets its environment, so child processes run without locale
+# settings (relevant for parsing `systemctl status`).
+CHILD_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+
+USAGE = """\
+Usage: {prog} enable | disable | status | available <feature>
+Supported features: gui revpi-con-can
+                    var-log.mount dphys-swapfile
+                    teamviewer-revpi pimodbus-client
+                    pimodbus-server systemd-timesyncd ssh
+                    logi-rts nodered noderedrevpinodes-server
+                    revpipyload bluetooth ieee80211 avahi
+                    external-antenna
+"""
+
+NOT_FOUND_RE = re.compile(rb"not(-| be )found")
 
 
-# reset environment
-if [ "$(/usr/bin/env | /bin/grep -Ev '^(PWD|SHLVL|_)=')" ]; then
-	exec /usr/bin/env - /bin/bash "$0" "$@"
-fi
+class Action(StrEnum):
+    """Command given as the first argument."""
 
-CONFIG=/boot/firmware/config.txt
+    ENABLE = auto()
+    DISABLE = auto()
+    STATUS = auto()
+    AVAILABLE = auto()
+    AVAILSTAT = auto()
 
-trap "exit 1" SIGUSR1
-PROC="$$"
 
-usage() {
-	cat <<-EOF
-		Usage: $(basename "$0") enable | disable | status | available <feature>
-		Supported features: gui revpi-con-can
-		                    var-log.mount dphys-swapfile
-		                    teamviewer-revpi pimodbus-client
-		                    pimodbus-server systemd-timesyncd ssh
-		                    logi-rts nodered noderedrevpinodes-server
-		                    revpipyload bluetooth ieee80211 avahi
-		                    external-antenna
-	EOF
+class FeatureName(StrEnum):
+    """Feature names accepted on the command line, including aliases."""
+
+    GUI = "gui"
+    REVPI_CON_CAN = "revpi-con-can"
+    VAR_LOG_MOUNT = "var-log.mount"
+    DPHYS_SWAPFILE = "dphys-swapfile"
+    TEAMVIEWER_REVPI = "teamviewer-revpi"
+    PIMODBUS_CLIENT = "pimodbus-client"
+    PIMODBUS_MASTER = "pimodbus-master"
+    PIMODBUS_SERVER = "pimodbus-server"
+    PIMODBUS_SLAVE = "pimodbus-slave"
+    SYSTEMD_TIMESYNCD = "systemd-timesyncd"
+    SSH = "ssh"
+    LOGI_RTS = "logi-rts"
+    NODERED = "nodered"
+    NODEREDREVPINODES_SERVER = "noderedrevpinodes-server"
+    REVPIPYLOAD = "revpipyload"
+    AVAHI = "avahi"
+    BLUETOOTH = "bluetooth"
+    IEEE80211 = "ieee80211"
+    EXTERNAL_ANTENNA = "external-antenna"
+
+
+# Deprecated names, still accepted for compatibility. They are not shown in the
+# usage, the bash completion or the man page.
+LEGACY_FEATURE_NAMES = frozenset({FeatureName.PIMODBUS_MASTER, FeatureName.PIMODBUS_SLAVE})
+
+
+class BoardType(IntEnum):
+    """Raspberry Pi compute module types (new-style revision code bits 4-11)."""
+
+    CM1 = 0x06
+    CM3 = 0x0A
+    CM4 = 0x14
+    CM4S = 0x15
+    CM5 = 0x18
+
+
+class RevPiModel(StrEnum):
+    """RevPi product family, detected like udev/50-revpi.rules in revpi-base-files."""
+
+    CORE = "revpi-core"
+    CONNECT = "revpi-connect"
+    CONNECT4 = "revpi-connect4"
+    CONNECT5 = "revpi-connect5"
+    COMPACT = "revpi-compact"
+    FLAT = "revpi-flat"
+    FLAT_S = "revpi-flat-s"
+
+    @classmethod
+    def from_compatible(cls, compatible: str) -> RevPiModel | None:
+        """Map a compatible entry such as "revpi-connect5-can-can" to its family."""
+        for prefix, model, exact in MODEL_RULES:
+            if compatible == prefix or (not exact and compatible.startswith(prefix)):
+                return model
+        return None
+
+
+# Same order and matching as the udev rule: most specific prefix first,
+# "revpi-flat" and "revpi-compact" only as exact entries.
+MODEL_RULES: tuple[tuple[str, RevPiModel, bool], ...] = (
+    ("revpi-core", RevPiModel.CORE, False),
+    ("revpi-connect5", RevPiModel.CONNECT5, False),
+    ("revpi-connect4", RevPiModel.CONNECT4, False),
+    ("revpi-connect", RevPiModel.CONNECT, False),
+    ("revpi-flat", RevPiModel.FLAT, True),
+    ("revpi-flat-s", RevPiModel.FLAT_S, False),
+    ("revpi-compact", RevPiModel.COMPACT, True),
+)
+
+CONNECT_MODELS = frozenset({RevPiModel.CONNECT, RevPiModel.CONNECT4, RevPiModel.CONNECT5})
+FLAT_MODELS = frozenset({RevPiModel.FLAT, RevPiModel.FLAT_S})
+
+
+class Phase(StrEnum):
+    """When a service hook runs, relative to switching the unit."""
+
+    PRE = auto()
+    POST = auto()
+
+
+class Output(Enum):
+    """What happens with a child process' output."""
+
+    PASS = auto()
+    STDOUT = auto()
+    MERGED = auto()
+    DISCARD = auto()
+
+
+class BoardRevisionError(Exception):
+    """The board revision code cannot be determined; the program exits with 1."""
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Exit code and captured output of a child process."""
+
+    returncode: int
+    stdout: bytes = b""
+
+
+def sysfile(rel: str) -> Path:
+    """Return the path of a system file below SYSROOT."""
+    return SYSROOT / rel
+
+
+def config_path() -> Path:
+    """Return the path of config.txt below SYSROOT."""
+    return sysfile("boot/firmware/config.txt")
+
+
+def emit(text: str) -> None:
+    """Write to stdout immediately so that child output keeps its order."""
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+def warn(message: str) -> None:
+    """Print *message* on stderr."""
+    print(f"revpi-config: {message}", file=sys.stderr, flush=True)
+
+
+def run(cmd: Sequence[str], output: Output = Output.PASS) -> CommandResult:
+    """Run an external program and return its exit code like a shell would."""
+    sys.stdout.flush()
+    kwargs: dict = {}
+    match output:
+        case Output.STDOUT:
+            kwargs["stdout"] = subprocess.PIPE
+        case Output.MERGED:
+            kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        case Output.DISCARD:
+            kwargs.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        proc = subprocess.run(list(cmd), env=CHILD_ENV, check=False, **kwargs)
+    except FileNotFoundError:
+        warn(f"{cmd[0]}: command not found")
+        return CommandResult(127)
+    except PermissionError:
+        warn(f"{cmd[0]}: permission denied")
+        return CommandResult(126)
+    rc = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+    return CommandResult(rc, proc.stdout or b"")
+
+
+def write_file_atomic(path: Path, data: bytes) -> None:
+    """Replace *path* with *data* via a synced temporary file in the same directory.
+
+    On any error the temporary file is removed and the original stays untouched.
+    """
+    try:
+        st: os.stat_result | None = path.stat()
+    except FileNotFoundError:
+        st = None
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        _apply_metadata(Path(tmp.name), st)
+        os.replace(tmp.name, path)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp.name)
+        raise
+    # On FAT, rename() only marks the moved file dirty, while the clusters of the
+    # replaced file are freed at once: until writeback, the directory entry on disk
+    # points to free clusters. fsync the file to write its directory entry.
+    _fsync_file(path)
+    _fsync_dir(path.parent)
+
+
+def _apply_metadata(tmp: Path, st: os.stat_result | None) -> None:
+    """Give *tmp* the mode and owner of the replaced file (or default mode for a new one)."""
+    if st is None:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode, uid, gid = 0o666 & ~umask, -1, -1
+    else:
+        mode, uid, gid = st.st_mode & 0o7777, st.st_uid, st.st_gid
+    cur = tmp.stat()
+    # FAT (/boot/firmware) has a fixed owner and mode per mount and rejects
+    # changes it cannot represent with EPERM.
+    with _ignore_errno(errno.EPERM):
+        if (cur.st_mode & 0o7777) != mode:
+            os.chmod(tmp, mode)
+    with _ignore_errno(errno.EPERM):
+        if os.geteuid() == 0 and uid != -1 and (cur.st_uid, cur.st_gid) != (uid, gid):
+            os.chown(tmp, uid, gid)
+
+
+@contextmanager
+def _ignore_errno(*codes: int) -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno not in codes:
+            raise
+
+
+def _fsync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with _ignore_errno(errno.EINVAL, errno.ENOTSUP):
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _content(line: bytes) -> bytes:
+    return line[:-1] if line.endswith(b"\n") else line
+
+
+def _split_lines(data: bytes) -> list[bytes]:
+    """Split like sed: every line keeps its newline, a final partial line has none."""
+    parts = data.split(b"\n")
+    lines = [part + b"\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
+def grep_rc(path: Path, pattern: re.Pattern[bytes]) -> int:
+    """Return grep's exit code: 0 match, 1 no match, 2 unreadable file."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return 2
+    return 0 if any(pattern.search(_content(line)) for line in _split_lines(data)) else 1
+
+
+def update_config(remove: Iterable[re.Pattern[bytes]], append: bytes = b"") -> bool:
+    """Delete matching lines from config.txt and append *append*, as `sed -i /re/d` plus `echo >>`.
+
+    Returns False if the file could not be read or written.
+    """
+    path = config_path()
+    try:
+        old: bytes | None = path.read_bytes()
+    except FileNotFoundError:
+        old = None
+    except OSError as exc:
+        warn(f"cannot read {path}: {exc.strerror}")
+        return False
+    patterns = tuple(remove)
+    kept = [
+        line
+        for line in _split_lines(old or b"")
+        if not any(p.search(_content(line)) for p in patterns)
+    ]
+    new = b"".join(kept) + append
+    if new == old or (old is None and not new):
+        return True
+    try:
+        write_file_atomic(path, new)
+    except OSError as exc:
+        warn(f"cannot write {path}: {exc.strerror}")
+        return False
+    return True
+
+
+def config_line_re(key: str, value: str, exact: bool = False) -> re.Pattern[bytes]:
+    """Pattern for `key=value` lines; prefix match like the original unless *exact*."""
+    regex = rb"^[ \t]*" + re.escape(f"{key}={value}".encode())
+    return re.compile(regex + (rb"$" if exact else b""))
+
+
+def board_type() -> int | None:
+    """Return the board type from /proc/cpuinfo, None if the code is not hexadecimal."""
+    try:
+        cpuinfo = sysfile("proc/cpuinfo").read_bytes()
+    except OSError:
+        cpuinfo = b""
+    fields = []
+    for line in _split_lines(cpuinfo):
+        line = _content(line)
+        if b"Revision" in line:
+            parts = line.split(b" ")
+            fields.append(parts[1] if len(parts) > 1 else line)
+    code = b"\n".join(fields).rstrip(b"\n")
+    if not code:
+        print(
+            "Unable to determine board revision code. Not running on a RevPi? Aborting.",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise BoardRevisionError
+    if not re.fullmatch(rb"[0-9a-fA-F]+", code):
+        return None
+    return (int(code, 16) & 0xFF0) >> 4
+
+
+def revpi_compatible() -> str | None:
+    """Return the first `kunbus,revpi-*` device tree entry without vendor.
+
+    "" if there is none, None if the compatible file cannot be read.
+    """
+    try:
+        data = sysfile("proc/device-tree/compatible").read_bytes()
+    except OSError:
+        return None
+    vendor = b"kunbus,"
+    for entry in data.split(b"\0"):
+        if vendor + b"revpi-" in entry:
+            # like udev's RESULT=="kunbus,revpi-…*": only entries starting with the vendor count
+            if not entry.startswith(vendor):
+                return ""
+            return entry[len(vendor) :].decode(errors="surrogateescape")
+    return ""
+
+
+def revpi_model() -> RevPiModel | None:
+    """Return the RevPi product family, None if unknown or unreadable."""
+    compatible = revpi_compatible()
+    return RevPiModel.from_compatible(compatible) if compatible else None
+
+
+def is_cm_with_wifi() -> bool:
+    """Return True on a CM4/CM5 whose WLAN chip uses the brcmfmac driver."""
+    return (
+        board_type() in (BoardType.CM4, BoardType.CM5)
+        and grep_rc(
+            sysfile("sys/class/ieee80211/phy0/device/uevent"), re.compile(rb"DRIVER=brcmfmac")
+        )
+        == 0
+    )
+
+
+def revpi_connect_rc() -> int:
+    """Exit code of the original `is_revpi_connect` (CM3 or CM4S plus compatible string)."""
+    if board_type() not in (BoardType.CM3, BoardType.CM4S):
+        return 1
+    compatible = revpi_compatible()
+    if compatible is None:
+        return 2  # unreadable: the original's grep failed, which counts as available
+    return 0 if RevPiModel.from_compatible(compatible) in CONNECT_MODELS else 1
+
+
+class Feature(ABC):
+    """A feature that can be enabled, disabled and queried."""
+
+    @abstractmethod
+    def enable(self) -> int:
+        """Enable the feature and return the value printed on stdout."""
+
+    @abstractmethod
+    def disable(self) -> int:
+        """Disable the feature and return the value printed on stdout."""
+
+    @abstractmethod
+    def status(self) -> int:
+        """Return 1 if the feature is enabled, otherwise 0."""
+
+    @abstractmethod
+    def is_available(self) -> bool:
+        """Return True if the feature can be used on this device."""
+
+    def run(self, action: Action, name: str) -> int:
+        """Execute *action* and return the value printed on stdout."""
+        match action:
+            case Action.STATUS:
+                return self.status()
+            case Action.AVAILABLE:
+                return int(self.is_available())
+            case Action.AVAILSTAT:
+                return self.status() if self.is_available() else 2
+            case Action.ENABLE:
+                return self.enable()
+            case Action.DISABLE:
+                return self.disable()
+
+
+class GuiFeature(Feature):
+    """Boot into the graphical target."""
+
+    def enable(self) -> int:
+        """Make graphical.target the default target."""
+        return run([SYSTEMCTL, "set-default", "graphical.target"]).returncode
+
+    def disable(self) -> int:
+        """Make multi-user.target the default target."""
+        return run([SYSTEMCTL, "set-default", "multi-user.target"]).returncode
+
+    def status(self) -> int:
+        """Return 1 if graphical.target is the default target."""
+        target = run([SYSTEMCTL, "get-default"], Output.STDOUT).stdout.rstrip(b"\n")
+        return 1 if target == b"graphical.target" else 0
+
+    def is_available(self) -> bool:
+        """Return True if a desktop (startx or labwc) is installed."""
+        return any(sysfile(p).exists() for p in ("usr/bin/startx", "usr/bin/labwc"))
+
+
+@dataclass(frozen=True)
+class OverlayFeature(Feature):
+    """A device tree overlay in config.txt, loaded at runtime via dtoverlay."""
+
+    overlay: str
+
+    @property
+    def pattern(self) -> re.Pattern[bytes]:
+        """Pattern for the lines of this overlay in config.txt."""
+        return config_line_re("dtoverlay", self.overlay)
+
+    # Like the original, the exit code of dtoverlay is reported even if
+    # config.txt could not be written.
+    def enable(self) -> int:
+        """Add the overlay to config.txt and load it at runtime."""
+        update_config([self.pattern], f"dtoverlay={self.overlay}\n".encode())
+        return run([DTOVERLAY, self.overlay]).returncode
+
+    def disable(self) -> int:
+        """Remove the overlay from config.txt and unload it at runtime."""
+        update_config([self.pattern])
+        return run([DTOVERLAY, "-r", self.overlay]).returncode
+
+    def status(self) -> int:
+        """Return 1 if config.txt contains the overlay."""
+        return 0 if grep_rc(config_path(), self.pattern) == 1 else 1
+
+    def is_available(self) -> bool:
+        """Return True on a RevPi Connect with a CM3 or CM4S."""
+        return revpi_connect_rc() != 1
+
+
+SERVICE_HOOKS: Mapping[tuple[str, Action, Phase], tuple[tuple[str, ...], ...]] = {
+    ("var-log.mount", Action.ENABLE, Phase.PRE): ((SYSTEMCTL, "unmask", "var-log.mount"),),
+    ("var-log.mount", Action.DISABLE, Phase.POST): ((SYSTEMCTL, "mask", "var-log.mount"),),
+    ("dphys-swapfile", Action.DISABLE, Phase.POST): ((DPHYS_SWAPFILE, "uninstall"),),
+    ("avahi-daemon", Action.ENABLE, Phase.POST): (
+        (SYSTEMCTL, "enable", "avahi-daemon.socket"),
+        (SYSTEMCTL, "start", "avahi-daemon.socket"),
+    ),
+    ("avahi-daemon", Action.DISABLE, Phase.POST): (
+        (SYSTEMCTL, "disable", "avahi-daemon.socket"),
+        (SYSTEMCTL, "stop", "avahi-daemon.socket"),
+    ),
 }
 
-# do_gui <verb>
-do_gui() {
-	case "$1" in
-	enable)
-		/bin/systemctl set-default graphical.target
-		;;
-	disable)
-		/bin/systemctl set-default multi-user.target
-		;;
-	status)
-		[ "$(/bin/systemctl get-default)" != "graphical.target" ]
-		return
-		;;
-	availstat)
-		if do_gui available; then
-			return 2
-		fi
-		do_gui status "$2"
-		return
-		;;
-	available)
-		if [ -e /usr/bin/startx ] || [ -e /usr/bin/labwc ]; then
-			return 1
-		else
-			return 0
-		fi
-		;;
-	esac
+
+@dataclass(frozen=True)
+class ServiceFeature(Feature):
+    """A systemd unit that is enabled and started (or disabled and stopped)."""
+
+    unit: str
+
+    def _hooks(self, action: Action, phase: Phase) -> None:
+        for cmd in SERVICE_HOOKS.get((self.unit, action, phase), ()):
+            run(cmd)
+
+    def _switch(self, action: Action, first: str, second: str) -> int:
+        self._hooks(action, Phase.PRE)
+        run([SYSTEMCTL, first, self.unit])
+        rc = run([SYSTEMCTL, second, self.unit]).returncode
+        self._hooks(action, Phase.POST)
+        return rc
+
+    def enable(self) -> int:
+        """Enable and start the unit, including its hooks."""
+        return self._switch(Action.ENABLE, "enable", "start")
+
+    def disable(self) -> int:
+        """Disable and stop the unit, including its hooks."""
+        return self._switch(Action.DISABLE, "disable", "stop")
+
+    def status(self) -> int:
+        """Return 1 unless `systemctl is-enabled` exits with 1."""
+        return 0 if run([SYSTEMCTL, "is-enabled", self.unit], Output.DISCARD).returncode == 1 else 1
+
+    def is_available(self) -> bool:
+        """Return True unless `systemctl status` reports the unit as not found."""
+        return not NOT_FOUND_RE.search(run([SYSTEMCTL, "status", self.unit], Output.MERGED).stdout)
+
+
+class Radio(StrEnum):
+    """Radio type, named like its feature."""
+
+    BLUETOOTH = "bluetooth"
+    IEEE80211 = "ieee80211"
+
+
+@dataclass(frozen=True)
+class WirelessFeature(Feature):
+    """A built-in radio switched via rfkill (and NetworkManager for WLAN)."""
+
+    radio: Radio
+
+    def run(self, action: Action, name: str) -> int:
+        """Execute *action* via rfkill and return the value printed on stdout."""
+        idx = self.rfkill_index()
+        if idx is None:
+            # Bluetooth device missing: the original answers 0 to everything.
+            return 0
+        match action:
+            case Action.AVAILABLE:
+                return int(bool(idx))
+            case Action.STATUS:
+                return self._soft_status(idx) if idx else 0
+            case Action.AVAILSTAT:
+                return self._soft_status(idx) if idx else 2
+            case Action.ENABLE | Action.DISABLE:
+                return self._switch(action, idx)
+
+    def rfkill_index(self) -> str | None:
+        """Return the rfkill index ("" if none); None if the Bluetooth device is missing."""
+        if not (is_cm_with_wifi() or revpi_model() in FLAT_MODELS):
+            return ""
+        if self.radio is Radio.IEEE80211:
+            return self._wlan_index()
+        return self._bluetooth_index()
+
+    @staticmethod
+    def _wlan_index() -> str:
+        phys = sorted(glob.glob(glob.escape(str(sysfile("sys/class/ieee80211"))) + "/*"))
+        # Like the original: without a phy this reads /device/uevent, and for an
+        # unknown driver the phy path itself is used as rfkill index.
+        idx = phys[0] if phys else ""
+        driver_re = re.compile(rb"DRIVER=(brcmfmac|mwifiex_sdio)")
+        if grep_rc(Path(idx + "/device/uevent"), driver_re) == 0:
+            rfkill = sorted(glob.glob(glob.escape(idx) + "/rfkill*"))
+            idx = rfkill[0].rpartition("/rfkill")[2] if rfkill else ""
+        return idx
+
+    @staticmethod
+    def _bluetooth_index() -> str | None:
+        hci = sysfile("sys/class/bluetooth/hci0")
+        if not hci.is_symlink():
+            return None
+        files = sorted(glob.glob(glob.escape(str(hci)) + "/rfkill*/index"))
+        data = b""
+        if files:
+            for name in files:
+                with suppress(OSError):
+                    data += Path(name).read_bytes()
+        else:
+            # The original runs `cat` without operands here, which reads stdin.
+            with suppress(OSError, ValueError, AttributeError):
+                data = sys.stdin.buffer.read()
+        return data.decode(errors="surrogateescape").rstrip("\n")
+
+    @staticmethod
+    def _soft_status(idx: str) -> int:
+        try:
+            raw = sysfile(f"sys/class/rfkill/rfkill{idx}/soft").read_bytes()
+        except OSError as exc:
+            warn(f"cannot read rfkill state: {exc.strerror}")
+            raw = b""
+        try:
+            blocked = int(raw.rstrip(b"\n") or b"0")
+        except ValueError:
+            blocked = 0
+        return 0 if blocked else 1
+
+    def _switch(self, action: Action, idx: str) -> int:
+        enable = action is Action.ENABLE
+        if self.radio is Radio.IEEE80211 and enable and not wlan_country_ok():
+            return 0  # like the original, although nothing was done
+        # `[ "$IDX" ] && rfkill ...` in the original: 1 without an index
+        rc = run([RFKILL, "unblock" if enable else "block", idx]).returncode if idx else 1
+        if self.radio is Radio.IEEE80211:
+            rc = set_networkmanager_wifi(enable)
+        return rc
+
+    def enable(self) -> int:
+        """Unblock the radio."""
+        return self.run(Action.ENABLE, self.radio)
+
+    def disable(self) -> int:
+        """Block the radio."""
+        return self.run(Action.DISABLE, self.radio)
+
+    def status(self) -> int:
+        """Return 1 if the radio is not soft-blocked."""
+        return self.run(Action.STATUS, self.radio)
+
+    def is_available(self) -> bool:
+        """Return True if the radio has an rfkill index."""
+        return bool(self.run(Action.AVAILABLE, self.radio))
+
+
+def wlan_country_ok() -> bool:
+    """Return False if cfg80211 is not loaded; warn if no WLAN country is set."""
+    regdom_file = sysfile("sys/module/cfg80211/parameters/ieee80211_regdom")
+    if not regdom_file.is_file():
+        warn("WLAN kernel module not active. Aborting.")
+        return False
+    with suppress(OSError):
+        if regdom_file.read_bytes().rstrip(b"\n") == b"00":
+            warn("WARNING: WLAN country isn't set. Set the WLAN country and reboot.")
+    return True
+
+
+def set_networkmanager_wifi(enable: bool) -> int:
+    """Switch the WLAN radio in NetworkManager, or in its state file if it is not running."""
+    if run([SYSTEMCTL, "-q", "is-active", "NetworkManager"]).returncode == 0:
+        return run([NMCLI, "radio", "wifi", "on" if enable else "off"]).returncode
+    state = sysfile("var/lib/NetworkManager/NetworkManager.state")
+    if not state.is_file():
+        return 0
+    try:
+        old = state.read_bytes()
+    except OSError as exc:
+        warn(f"cannot read {state}: {exc.strerror}")
+        return 2
+    value = b"true" if enable else b"false"
+    new = re.sub(rb"(?m)^(WirelessEnabled)=.*$", rb"\1=" + value, old)
+    if new != old:
+        try:
+            write_file_atomic(state, new)
+        except OSError as exc:
+            warn(f"cannot write {state}: {exc.strerror}")
+            return 4
+    return 0
+
+
+ANT_PATTERNS = (config_line_re("dtparam", "ant1"), config_line_re("dtparam", "ant2"))
+
+
+class ExternalAntennaFeature(Feature):
+    """Use the external WLAN antenna of a CM4/CM5 via `dtparam=ant2`."""
+
+    def enable(self) -> int:
+        """Select the external antenna in config.txt."""
+        return 0 if update_config(ANT_PATTERNS, b"dtparam=ant2\n") else 1
+
+    def disable(self) -> int:
+        """Select the internal antenna by removing the ant1/ant2 lines."""
+        # Like the original: always 0, even if config.txt was not written.
+        update_config(ANT_PATTERNS)
+        return 0
+
+    def status(self) -> int:
+        """Return 1 if config.txt selects the external antenna."""
+        return (
+            0 if grep_rc(config_path(), config_line_re("dtparam", "ant2", exact=True)) == 1 else 1
+        )
+
+    def is_available(self) -> bool:
+        """Return True on a CM4/CM5 with WLAN."""
+        return is_cm_with_wifi()
+
+
+FEATURES: Mapping[FeatureName, Feature] = {
+    FeatureName.GUI: GuiFeature(),
+    FeatureName.REVPI_CON_CAN: OverlayFeature("revpi-con-can"),
+    FeatureName.VAR_LOG_MOUNT: ServiceFeature("var-log.mount"),
+    FeatureName.DPHYS_SWAPFILE: ServiceFeature("dphys-swapfile"),
+    FeatureName.TEAMVIEWER_REVPI: ServiceFeature("teamviewer-revpi"),
+    FeatureName.PIMODBUS_CLIENT: ServiceFeature("pimodbus-client"),
+    FeatureName.PIMODBUS_MASTER: ServiceFeature("pimodbus-client"),
+    FeatureName.PIMODBUS_SERVER: ServiceFeature("pimodbus-server"),
+    FeatureName.PIMODBUS_SLAVE: ServiceFeature("pimodbus-server"),
+    FeatureName.SYSTEMD_TIMESYNCD: ServiceFeature("systemd-timesyncd"),
+    FeatureName.SSH: ServiceFeature("ssh"),
+    FeatureName.LOGI_RTS: ServiceFeature("logi-rts"),
+    FeatureName.NODERED: ServiceFeature("nodered"),
+    FeatureName.NODEREDREVPINODES_SERVER: ServiceFeature("noderedrevpinodes-server"),
+    FeatureName.REVPIPYLOAD: ServiceFeature("revpipyload"),
+    FeatureName.AVAHI: ServiceFeature("avahi-daemon"),
+    FeatureName.BLUETOOTH: WirelessFeature(Radio.BLUETOOTH),
+    FeatureName.IEEE80211: WirelessFeature(Radio.IEEE80211),
+    FeatureName.EXTERNAL_ANTENNA: ExternalAntennaFeature(),
 }
 
-rpi_revision_code() {
-	# see https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#new-style-revision-codes
-	code=$(grep Revision /proc/cpuinfo | cut -d' ' -f2)
 
-	if [ -z "$code" ]; then
-		echo >&2 "Unable to determine board revision code. Not running on a RevPi?. Aborting."
-		# we are running in a subshell, thus cannot exit directly here
-		kill -10 "$PROC"
-		return
-	fi
+def usage(prog: str) -> int:
+    """Print the usage on stdout like the original (callers may parse stdout)."""
+    emit(USAGE.format(prog=prog))
+    return 0
 
-	# Convert the hexadecimal revision code to base 10
-	echo $((16#${code}))
-}
 
-rpi_type() {
-	code=$(rpi_revision_code)
-	mask=4080
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the command line *argv* and return the exit code."""
+    args = list(sys.argv if argv is None else argv)
+    prog = os.path.basename(args[0]) if args else "revpi-config"
+    try:
+        action = Action(args[1])
+    except (IndexError, ValueError):
+        return usage(prog)
+    try:
+        for name in args[2:]:
+            try:
+                feature = FEATURES[FeatureName(name)]
+            except ValueError:
+                return usage(prog)
+            emit(f"{feature.run(action, name)} ")
+        emit("\n")
+    except BoardRevisionError:
+        return 1
+    return 0
 
-	echo $(((code & mask) >> 4))
-}
 
-is_cm1() {
-	test "$(rpi_type)" -eq 6
-}
-
-is_not_cm1() {
-	! is_cm1
-}
-
-is_cm3() {
-	test "$(rpi_type)" -eq 10
-}
-
-is_cm4s() {
-	test "$(rpi_type)" -eq 21
-}
-
-is_cm4() {
-	test "$(rpi_type)" -eq 20
-}
-
-is_cm5() {
-	test "$(rpi_type)" -eq 24
-}
-
-is_cm_with_wifi() {
-	if is_cm4 || is_cm5 && grep -q 'DRIVER=brcmfmac' /sys/class/ieee80211/phy0/device/uevent 2>/dev/null; then
-		return 0
-	else
-		return 1
-	fi
-}
-
-is_revpi_connect() {
-	is_cm3 || is_cm4s && /bin/grep -F -q 'kunbus,revpi-connect' /proc/device-tree/compatible
-}
-
-get_config_var() {
-	/bin/grep -E "^[[:blank:]]*${1}=" "$CONFIG" |
-		/usr/bin/cut -d= -f2- | /usr/bin/tail -1
-}
-
-clear_config_var() {
-	/bin/sed -r -i -e "/^[[:blank:]]*${1}=${2}/d" "$CONFIG"
-	/bin/sync
-}
-
-set_config_var() {
-	if [ "$(get_config_var $1)" = "$2" ]; then
-		return
-	fi
-	clear_config_var "$1"
-	echo "$1=$2" >>"$CONFIG"
-	/bin/sync
-}
-
-# do_config <verb> <variable-name> <variable-value> <available-hook>
-do_config() {
-	case "$1" in
-	enable)
-		set_config_var "$2" "$3"
-		;;
-	disable)
-		clear_config_var "$2" "$3"
-		;;
-	status)
-		val="$(get_config_var $2)"
-		if [ -z "$val" ]; then
-			echo -n "0 "
-		else
-			echo -n "$val "
-		fi
-		if [ -n "$3" ]; then
-			[ "$3" != "$val" ]
-			return
-		else
-			[ -z "$val" ]
-			return
-		fi
-		;;
-	available)
-		eval "$4"
-		[ $? = 1 ]
-		return
-		;;
-	availstat)
-		if do_config available "$2" "$3" "$4"; then
-			return 2
-		fi
-		do_config status "$2" "$3" "$4"
-		return
-		;;
-	esac
-}
-
-# do_overlay <verb> <overlay-name> <available-hook>
-do_overlay() {
-	case "$1" in
-	enable)
-		clear_config_var "dtoverlay" "$2"
-		echo "dtoverlay=$2" >>"$CONFIG"
-		/usr/bin/dtoverlay "$2"
-		;;
-	disable)
-		clear_config_var "dtoverlay" "$2"
-		/usr/bin/dtoverlay -r "$2"
-		;;
-	status)
-		/bin/grep -E -q "^[[:blank:]]*dtoverlay=$2" "$CONFIG"
-		[ $? = 1 ]
-		return
-		;;
-	available)
-		eval "$3"
-		[ $? = 1 ]
-		return
-		;;
-	availstat)
-		if do_overlay available "$2" "$3"; then
-			return 2
-		fi
-		do_overlay status "$2" "$3"
-		return
-		;;
-	esac
-}
-
-avahi-daemon-post-disable() {
-	# Disable the avahi socket AFTER disabling the service unit
-	# Note: This is because a connected socket could interrupt stop
-	/bin/systemctl disable avahi-daemon.socket
-	/bin/systemctl stop avahi-daemon.socket
-}
-avahi-daemon-post-enable() {
-	# Enable the avahi socket after enabling the service unit
-	/bin/systemctl enable avahi-daemon.socket
-	/bin/systemctl start avahi-daemon.socket
-}
-
-dphys-swapfile-post-disable() {
-	# remove swapfile
-	/sbin/dphys-swapfile uninstall
-}
-
-var-log.mount-pre-enable() {
-	# disable is no longer sufficient on stretch
-	/bin/systemctl unmask var-log.mount
-}
-
-var-log.mount-post-disable() {
-	/bin/systemctl mask var-log.mount
-}
-
-# do_service <verb> <service>
-do_service() {
-	declare -f "$2-pre-$1" >/dev/null 2>&1 && eval "$2-pre-$1"
-	case "$1" in
-	enable)
-		/bin/systemctl enable "$2"
-		/bin/systemctl start "$2"
-		;;
-	disable)
-		/bin/systemctl disable "$2"
-		/bin/systemctl stop "$2"
-		;;
-	status)
-		/bin/systemctl is-enabled "$2" >/dev/null 2>&1
-		[ $? = 1 ]
-		return
-		;;
-	available)
-		/bin/systemctl status "$2" 2>&1 | /bin/grep -qE "not(-| be )found"
-		return
-		;;
-	availstat)
-		if do_service available "$2"; then
-			return 2
-		fi
-		do_service status "$2"
-		return
-		;;
-	esac
-	ret=$?
-	declare -f "$2-post-$1" >/dev/null 2>&1 && eval "$2-post-$1"
-	return $ret
-}
-
-# Check if the WLAN country is set with the cfg80211 kernel module's
-# ieee80211_regdom parameter. Abort if it isn't present in sysfs as the kernel
-# module isn't loaded then. Print a warning when the country wasn't explicitly
-# set.
-#
-# If the country isn't explicitly set then a fallback is used. This is fine, so
-# a warning is printed instead of aborting.
-#
-# The value of ieee80211_regdom is 00 if no country was explicitly set.
-_check_wlan_country_set() {
-	local regdom_param_file=/sys/module/cfg80211/parameters/ieee80211_regdom
-	if [ ! -f "$regdom_param_file" ]; then
-		printf "WLAN kernel module not active. Aborting.\n" >&2
-		return 1
-	fi
-
-	local regdom="$(cat "$regdom_param_file")"
-	if [ "$regdom" = "00" ]; then
-		printf "WARNING: WLAN country isn't set. Set the WLAN country and reboot.\n" >&2
-	fi
-
-	return 0
-}
-
-_set_wlan_state_networkmanager() {
-	local state_file=/var/lib/NetworkManager/NetworkManager.state
-	local action="$1"
-	local enabled=false
-	local radio=off
-
-	case "$action" in
-	enable)
-		enabled=true
-		radio=on
-		;;
-	disable)
-		enabled=false
-		radio=off
-		;;
-	*)
-		printf "BUG: cannot pass '%s' to _set_wlan_state_networkmanager()\n" "$action" >&2
-		return 1
-		;;
-	esac
-
-	if systemctl -q is-active NetworkManager; then
-		nmcli radio wifi "$radio"
-	elif [ -f "$state_file" ]; then
-		sed -i -e "s/^\(WirelessEnabled\)=.*\$/\1=$enabled/" "$state_file"
-	fi
-}
-
-# do_wireless <verb> <type> (where type is "bluetooth" or "ieee80211")
-do_wireless() {
-	shopt -s nullglob
-	if is_cm_with_wifi || grep -q "revpi-flat" "/proc/device-tree/compatible"; then
-		if [ "$2" = "ieee80211" ]; then
-			#built-in devices are recognizable by having a devicetree node
-			IDX=(/sys/class/"$2"/*)
-			if grep -q -E 'DRIVER=(brcmfmac|mwifiex_sdio)' "$IDX"/device/uevent; then
-				# search for rfkill directory
-				IDX=("$IDX"/rfkill*)
-				# strip everything except index
-				IDX="${IDX##*/rfkill}"
-			fi
-		else
-			hci_device="/sys/class/bluetooth/hci0"
-
-			if [ ! -L $hci_device ]; then
-				# The bluetooth device is not present and
-				# the device should have been brought up by revpi-bluetooth's udev rules
-				# or vendor magic (devices based on CM4 and newer). Nothing we can do here,
-				# so treat the interface as disabled.
-				return 0
-			fi
-
-			IDX=$(cat "$hci_device"/rfkill*/index)
-		fi
-	fi
-	shopt -u nullglob
-
-	case "$1" in
-	enable)
-		if [ "$2" = "ieee80211" ] && ! _check_wlan_country_set; then
-			return
-		fi
-		[ "$IDX" ] && rfkill unblock "$IDX"
-		if [ "$2" = "ieee80211" ]; then
-			_set_wlan_state_networkmanager "$1"
-		fi
-		;;
-	disable)
-		# don't check whether the WLAN country is set when disabling as it
-		# should always be possible to disable it
-		[ "$IDX" ] && rfkill block "$IDX"
-		if [ "$2" = "ieee80211" ]; then
-			_set_wlan_state_networkmanager "$1"
-		fi
-		;;
-	status)
-		[ -z "$IDX" ] && return 0
-		disabled=$(</sys/class/rfkill/rfkill"$IDX"/soft)
-		# invert value
-		((disabled))
-		return
-		;;
-	available)
-		[ -z "$IDX" ]
-		return
-		;;
-	availstat)
-		[ -z "$IDX" ] && return 2
-		disabled=$(</sys/class/rfkill/rfkill"$IDX"/soft)
-		# invert value
-		((disabled))
-		return
-		;;
-	esac
-}
-
-do_cm_external_antenna() {
-	case "$1" in
-	enable)
-		clear_config_var "dtparam" "ant1"
-		clear_config_var "dtparam" "ant2"
-		echo "dtparam=ant2" >>"$CONFIG"
-		;;
-	disable)
-		clear_config_var "dtparam" "ant1"
-		clear_config_var "dtparam" "ant2"
-		;;
-	status)
-		/bin/grep -E -q "^[[:blank:]]*dtparam=ant2$" "$CONFIG"
-		[ $? = 1 ]
-		return
-		;;
-	available)
-		is_cm_with_wifi
-		[ $? = 1 ]
-		return
-		;;
-	availstat)
-		if do_cm_external_antenna available; then
-			return 2
-		fi
-		do_cm_external_antenna status
-		return
-		;;
-	esac
-}
-
-if [ "$1" != enable ] &&
-	[ "$1" != disable ] &&
-	[ "$1" != status ] &&
-	[ "$1" != available ] &&
-	[ "$1" != availstat ]; then
-	usage
-	exit
-fi
-
-cmd="$1"
-shift
-while [ $# -gt 0 ]; do
-	svc="$1"
-	case "$svc" in
-	gui)
-		do_gui "$cmd"
-		;;
-	revpi-con-can)
-		do_overlay "$cmd" "$svc" is_revpi_connect
-		;;
-	var-log.mount)
-		do_service "$cmd" "$svc"
-		;;
-	dphys-swapfile)
-		do_service "$cmd" "$svc"
-		;;
-	teamviewer-revpi)
-		do_service "$cmd" "$svc"
-		;;
-	# The option pimodbus-master is deprecated and for compatibility only
-	pimodbus-client|pimodbus-master)
-		do_service "$cmd" pimodbus-client
-		;;
-	# The option pimodbus-slave is deprecated and for compatibility only
-	pimodbus-server|pimodbus-slave)
-		do_service "$cmd" pimodbus-server
-		;;
-	systemd-timesyncd)
-		do_service "$cmd" "$svc"
-		;;
-	ssh)
-		do_service "$cmd" "$svc"
-		;;
-	logi-rts)
-		do_service "$cmd" "$svc"
-		;;
-	nodered)
-		do_service "$cmd" "$svc"
-		;;
-	noderedrevpinodes-server)
-		do_service "$cmd" "$svc"
-		;;
-	revpipyload)
-		do_service "$cmd" "$svc"
-		;;
-	avahi)
-		do_service "$cmd" avahi-daemon
-		;;
-	bluetooth)
-		do_wireless "$cmd" "$svc"
-		;;
-	ieee80211)
-		do_wireless "$cmd" "$svc"
-		;;
-	external-antenna)
-		do_cm_external_antenna "$cmd"
-		;;
-	*)
-		usage
-		exit
-		;;
-	esac
-	echo -n "$? "
-	shift
-done
-
-echo
+if __name__ == "__main__":
+    sys.exit(main())

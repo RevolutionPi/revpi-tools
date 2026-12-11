@@ -1,0 +1,674 @@
+#!/usr/bin/python3
+#
+# SPDX-FileCopyrightText: 2026 KUNBUS GmbH
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Tests for revpi-config (Python port).
+
+The reference cases in revpi_config_reference.json were recorded with the
+original Bash implementation on a RevPi Connect 5. The fake system below
+reproduces that device: system files live in a temporary SYSROOT and external
+programs are replaced by a fake command runner.
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shutil
+import stat
+import sys
+import tempfile
+import unittest
+from collections.abc import Sequence
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+
+
+def load_module() -> ModuleType:
+    """Load the revpi-config script, which has no .py suffix, as a module."""
+    candidates = [HERE / "revpi-config", HERE.parent / "revpi-config" / "revpi-config"]
+    if env := os.environ.get("REVPI_CONFIG"):
+        candidates.insert(0, Path(env))
+    path = next(p for p in candidates if p.is_file())
+    loader = importlib.machinery.SourceFileLoader("revpi_config", str(path))
+    spec = importlib.util.spec_from_loader("revpi_config", loader)
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses resolves string annotations via sys.modules (Python < 3.14).
+    sys.modules[spec.name] = module
+    loader.exec_module(module)
+    return module
+
+
+rc_mod = load_module()
+
+with open(HERE / "revpi_config_reference.json", encoding="utf-8") as f:
+    REFERENCE = json.load(f)
+FIXTURES = REFERENCE["fixtures"]
+
+SYSTEMCTL = rc_mod.SYSTEMCTL
+CONNECT5_COMPATIBLE = "kunbus,revpi-connect5-can\0kunbus,revpi-connect5\0brcm,bcm2712\0"
+CONNECT5_CPUINFO = (
+    "processor\t: 0\nRevision\t: d04180\nSerial\t\t: 10000000deadbeef\n"
+    "Model\t\t: Raspberry Pi Compute Module 5 Rev 1.0\n"
+)
+
+# State of the reference device: is-enabled exit code per unit (4 = not found).
+DEVICE_UNITS = {
+    "dphys-swapfile": 1,
+    "pimodbus-client": 1,
+    "pimodbus-server": 1,
+    "revpipyload": 1,
+    "systemd-timesyncd": 0,
+    "ssh": 0,
+    "avahi-daemon": 0,
+    "avahi-daemon.socket": 0,
+    "NetworkManager": 0,
+    "var-log.mount": 4,
+    "teamviewer-revpi": 4,
+    "logi-rts": 4,
+    "nodered": 4,
+    "noderedrevpinodes-server": 4,
+}
+PRIVILEGED = {"enable", "disable", "start", "stop", "set-default", "mask", "unmask"}
+
+
+class FakeSystem:
+    """Fake external programs; records every command."""
+
+    def __init__(
+        self,
+        user: str = "root",
+        units: dict[str, int] | None = None,
+        default_target: str = "multi-user.target",
+        nm_active: bool = True,
+    ) -> None:
+        self.user = user
+        self.units = dict(DEVICE_UNITS if units is None else units)
+        self.default_target = default_target
+        self.nm_active = nm_active
+        self.commands = []
+
+    def run(
+        self, cmd: Sequence[str], output: rc_mod.Output = rc_mod.Output.PASS
+    ) -> rc_mod.CommandResult:
+        """Record *cmd* and return the result the device would give."""
+        cmd = list(cmd)
+        self.commands.append(cmd)
+        prog = cmd[0]
+        if prog == SYSTEMCTL or prog == "systemctl":
+            return self._systemctl(cmd[1:])
+        if prog == rc_mod.DTOVERLAY:
+            print("dtoverlay-stub " + " ".join(cmd[1:]))
+            print("dtoverlay-stub-err", file=sys.stderr)
+            return rc_mod.CommandResult(3)
+        if prog == rc_mod.NMCLI:
+            return rc_mod.CommandResult(0 if self.user == "root" else 1)
+        if prog in (rc_mod.RFKILL, rc_mod.DPHYS_SWAPFILE):
+            return rc_mod.CommandResult(0)
+        raise AssertionError(f"unexpected command {cmd}")
+
+    def _systemctl(self, args: list[str]) -> rc_mod.CommandResult:
+        Result = rc_mod.CommandResult
+        verb, unit = args[0], args[-1]
+        exists = self.units.get(unit, 4) != 4
+        if verb in PRIVILEGED and self.user != "root":
+            return Result(1)
+        match verb:
+            case "get-default":
+                return Result(0, f"{self.default_target}\n".encode())
+            case "set-default" | "mask" | "unmask":
+                return Result(0)
+            case "enable" | "disable":
+                return Result(0 if exists else 1)
+            case "start" | "stop":
+                return Result(0 if exists else 5)
+            case "is-enabled":
+                return Result(self.units.get(unit, 4))
+            case "-q":
+                return Result(0 if self.nm_active else 3)
+            case "status":
+                if exists:
+                    return Result(3, f"○ {unit}.service - x\n     Loaded: loaded\n".encode())
+                return Result(4, f"Unit {unit}.service could not be found.\n".encode())
+        raise AssertionError(f"unexpected systemctl {args}")
+
+    def without(self, *skip: tuple[str, str]) -> list[list[str]]:
+        """Return the recorded commands except those starting with one of *skip*."""
+        return [c for c in self.commands if c[:2] not in [list(s) for s in skip]]
+
+
+def make_device_root(
+    root: Path,
+    config: str | None = "real",
+    cpuinfo: str | None = None,
+    compatible: str | None = None,
+) -> None:
+    """Create the Connect 5 system files below *root*."""
+
+    def put(rel: str, data: str | bytes, mode: int = 0o644) -> None:
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data.encode() if isinstance(data, str) else data)
+        p.chmod(mode)
+
+    put("proc/cpuinfo", FIXTURES["cpuinfo"][cpuinfo] if cpuinfo else CONNECT5_CPUINFO)
+    put(
+        "proc/device-tree/compatible",
+        FIXTURES["compatible"][compatible] if compatible else CONNECT5_COMPATIBLE,
+    )
+    put("sys/class/ieee80211/phy0/device/uevent", "DRIVER=brcmfmac\nOF_NAME=wifi\n")
+    (root / "sys/class/ieee80211/phy0/rfkill1").mkdir(parents=True)
+    put("sys/devices/serial0/bluetooth/hci0/rfkill0/index", "0\n")
+    (root / "sys/class/bluetooth").mkdir(parents=True)
+    (root / "sys/class/bluetooth/hci0").symlink_to(root / "sys/devices/serial0/bluetooth/hci0")
+    put("sys/class/rfkill/rfkill0/soft", "1\n")
+    put("sys/class/rfkill/rfkill1/soft", "0\n")
+    put("sys/module/cfg80211/parameters/ieee80211_regdom", "00\n")
+    put(
+        "var/lib/NetworkManager/NetworkManager.state",
+        "[main]\nNetworkingEnabled=true\nWirelessEnabled=true\nWWANEnabled=true\n",
+    )
+    (root / "boot/firmware").mkdir(parents=True)
+    if config is not None:
+        put("boot/firmware/config.txt", FIXTURES["config"][config], 0o755)
+
+
+class SysrootTestCase(unittest.TestCase):
+    """Base class with a temporary SYSROOT."""
+
+    def setUp(self) -> None:
+        """Create an empty temporary SYSROOT."""
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def invoke(
+        self, *args: str, system: FakeSystem | None = None, stdin: bytes | mock.Mock = b""
+    ) -> tuple[str, str, int]:
+        """Run main() and return (stdout, stderr, exit code)."""
+        system = system or FakeSystem()
+        self.system = system
+        out, err = io.StringIO(), io.StringIO()
+        fake_stdin = mock.Mock(buffer=io.BytesIO(stdin)) if isinstance(stdin, bytes) else stdin
+        with (
+            mock.patch.object(rc_mod, "SYSROOT", self.root),
+            mock.patch.object(rc_mod, "run", system.run),
+            mock.patch.object(sys, "stdin", fake_stdin),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            if system.user != "root":
+                with mock.patch.object(
+                    rc_mod.tempfile,
+                    "NamedTemporaryFile",
+                    side_effect=PermissionError(13, "Permission denied"),
+                ):
+                    code = rc_mod.main(["/usr/bin/revpi-config", *args])
+            else:
+                code = rc_mod.main(["/usr/bin/revpi-config", *args])
+        return out.getvalue(), err.getvalue(), code
+
+    @property
+    def config(self) -> Path:
+        """Path of config.txt in the temporary SYSROOT."""
+        return self.root / "boot/firmware/config.txt"
+
+
+class ReferenceTest(SysrootTestCase):
+    """Every case recorded on the device: stdout, exit code and config.txt."""
+
+    def check(self, case: dict[str, Any]) -> None:
+        """Run one reference case and compare it with its expected result."""
+        sc = case["scenario"] or {}
+        fw = sc.get("fw", "real")
+        make_device_root(
+            self.root, None if fw == "none" else fw, sc.get("cpuinfo"), sc.get("compat")
+        )
+        out, _, code = self.invoke(*case["args"], system=FakeSystem(case["user"]))
+        exp = case["expected"]
+        self.assertEqual(out, exp["stdout"])
+        self.assertEqual(code, exp["rc"])
+        self.assertNotIn("revpi-config:", out)
+        if "config_after" in exp:
+            actual = self.config.read_bytes().decode() if self.config.exists() else None
+            self.assertEqual(actual, exp["config_after"])
+
+
+def _add_reference_tests() -> None:
+    for n, case in enumerate(REFERENCE["cases"]):
+        name = f"test_{n:03d}_" + "".join(ch if ch.isalnum() else "_" for ch in case["id"])[:90]
+        setattr(ReferenceTest, name, lambda self, c=case: self.check(c))
+
+
+_add_reference_tests()
+
+
+class SideEffectTest(SysrootTestCase):
+    """Commands run per feature (the side effects of enable/disable)."""
+
+    def setUp(self) -> None:
+        """Populate the SYSROOT with the files of the reference Connect 5."""
+        super().setUp()
+        make_device_root(self.root)
+
+    def test_service_enable_disable(self) -> None:
+        """Aliases switch the right unit: enable/start and disable/stop."""
+        self.assertEqual(self.invoke("enable", "pimodbus-master")[0], "0 \n")
+        self.assertEqual(
+            self.system.commands[-2:],
+            [[SYSTEMCTL, "enable", "pimodbus-client"], [SYSTEMCTL, "start", "pimodbus-client"]],
+        )
+        self.assertEqual(self.invoke("disable", "pimodbus-slave")[0], "0 \n")
+        self.assertEqual(
+            self.system.commands[-2:],
+            [[SYSTEMCTL, "disable", "pimodbus-server"], [SYSTEMCTL, "stop", "pimodbus-server"]],
+        )
+
+    def test_service_rc_is_start_rc(self) -> None:
+        """The printed value is the exit code of `systemctl start`."""
+        units = dict(DEVICE_UNITS, ssh=0)
+        system = FakeSystem(units=units)
+        system._systemctl = lambda args: rc_mod.CommandResult(7 if args[0] == "start" else 0)
+        self.assertEqual(self.invoke("enable", "ssh", system=system)[0], "7 \n")
+
+    def test_var_log_mount_hooks(self) -> None:
+        """var-log.mount is unmasked before enable and masked after disable."""
+        system = FakeSystem(units=dict(DEVICE_UNITS, **{"var-log.mount": 1}))
+        self.invoke("enable", "var-log.mount", system=system)
+        self.assertEqual(
+            system.without(("/bin/systemctl", "status")),
+            [
+                [SYSTEMCTL, "unmask", "var-log.mount"],
+                [SYSTEMCTL, "enable", "var-log.mount"],
+                [SYSTEMCTL, "start", "var-log.mount"],
+            ],
+        )
+        system = FakeSystem(units=dict(DEVICE_UNITS, **{"var-log.mount": 1}))
+        self.invoke("disable", "var-log.mount", system=system)
+        self.assertEqual(
+            system.without(("/bin/systemctl", "status")),
+            [
+                [SYSTEMCTL, "disable", "var-log.mount"],
+                [SYSTEMCTL, "stop", "var-log.mount"],
+                [SYSTEMCTL, "mask", "var-log.mount"],
+            ],
+        )
+
+    def test_avahi_socket_hooks(self) -> None:
+        """The avahi feature also switches avahi-daemon.socket."""
+        self.invoke("enable", "avahi")
+        self.assertEqual(
+            self.system.without((SYSTEMCTL, "status")),
+            [
+                [SYSTEMCTL, "enable", "avahi-daemon"],
+                [SYSTEMCTL, "start", "avahi-daemon"],
+                [SYSTEMCTL, "enable", "avahi-daemon.socket"],
+                [SYSTEMCTL, "start", "avahi-daemon.socket"],
+            ],
+        )
+        self.invoke("disable", "avahi")
+        self.assertEqual(
+            self.system.without((SYSTEMCTL, "status")),
+            [
+                [SYSTEMCTL, "disable", "avahi-daemon"],
+                [SYSTEMCTL, "stop", "avahi-daemon"],
+                [SYSTEMCTL, "disable", "avahi-daemon.socket"],
+                [SYSTEMCTL, "stop", "avahi-daemon.socket"],
+            ],
+        )
+
+    def test_dphys_swapfile_uninstall(self) -> None:
+        """Disabling dphys-swapfile removes the swap file."""
+        self.invoke("disable", "dphys-swapfile")
+        self.assertEqual(self.system.commands[-1], [rc_mod.DPHYS_SWAPFILE, "uninstall"])
+
+    def test_gui(self) -> None:
+        """The gui feature switches the systemd default target."""
+        (self.root / "usr/bin").mkdir(parents=True)
+        (self.root / "usr/bin/labwc").touch()
+        self.assertEqual(self.invoke("enable", "gui")[0], "0 \n")
+        self.assertEqual(self.system.commands, [[SYSTEMCTL, "set-default", "graphical.target"]])
+        self.assertEqual(self.invoke("disable", "gui")[0], "0 \n")
+        self.assertEqual(self.system.commands, [[SYSTEMCTL, "set-default", "multi-user.target"]])
+        system = FakeSystem(default_target="graphical.target")
+        self.assertEqual(self.invoke("availstat", "gui", system=system)[0], "1 \n")
+
+    def test_wlan_with_networkmanager(self) -> None:
+        """WLAN is switched via rfkill and nmcli if NetworkManager runs."""
+        self.assertEqual(self.invoke("disable", "ieee80211")[0], "0 \n")
+        self.assertEqual(
+            self.system.commands,
+            [
+                [rc_mod.RFKILL, "block", "1"],
+                [SYSTEMCTL, "-q", "is-active", "NetworkManager"],
+                [rc_mod.NMCLI, "radio", "wifi", "off"],
+            ],
+        )
+
+    def test_wlan_without_networkmanager_edits_state_file(self) -> None:
+        """Without NetworkManager its state file is edited."""
+        state = self.root / "var/lib/NetworkManager/NetworkManager.state"
+        self.assertEqual(
+            self.invoke("disable", "ieee80211", system=FakeSystem(nm_active=False))[0], "0 \n"
+        )
+        self.assertEqual(
+            state.read_text(),
+            "[main]\nNetworkingEnabled=true\nWirelessEnabled=false\nWWANEnabled=true\n",
+        )
+        self.assertNotIn([rc_mod.NMCLI, "radio", "wifi", "off"], self.system.commands)
+
+    def test_bluetooth(self) -> None:
+        """Bluetooth is switched via rfkill with the index of hci0."""
+        self.assertEqual(self.invoke("enable", "bluetooth")[0], "0 \n")
+        self.assertEqual(self.system.commands, [[rc_mod.RFKILL, "unblock", "0"]])
+
+    def use_board(self, cpuinfo: str, compatible: str, config: str) -> None:
+        """Switch the fake device to another board, compatible string and config.txt."""
+        (self.root / "proc/cpuinfo").write_text(FIXTURES["cpuinfo"][cpuinfo])
+        (self.root / "proc/device-tree/compatible").write_text(FIXTURES["compatible"][compatible])
+        self.config.write_text(FIXTURES["config"][config])
+
+    def test_overlay_unchanged_config_runs_dtoverlay(self) -> None:
+        """An unchanged config.txt is not written; dtoverlay still runs."""
+        self.use_board("cm3", "connect", "con")
+        out, _, _ = self.invoke("enable", "revpi-con-can", system=FakeSystem("pi"))
+        self.assertEqual(out, "dtoverlay-stub revpi-con-can\n3 \n")
+
+    def test_wlan_enable_without_cfg80211_reports_success(self) -> None:
+        """Like the original: 0 is printed although nothing was done."""
+        (self.root / "sys/module/cfg80211/parameters/ieee80211_regdom").unlink()
+        out, err, code = self.invoke("enable", "ieee80211")
+        self.assertEqual((out, code), ("0 \n", 0))
+        self.assertIn("WLAN kernel module not active", err)
+        self.assertEqual(self.system.commands, [])
+
+    def test_bluetooth_without_hci0(self) -> None:
+        """Like the original: without hci0 every command answers 0 and does nothing."""
+        (self.root / "sys/class/bluetooth/hci0").unlink()
+        for verb in ("status", "available", "availstat", "enable", "disable"):
+            self.assertEqual(self.invoke(verb, "bluetooth")[0], "0 \n", verb)
+        self.assertEqual(self.system.commands, [])
+
+    def test_bluetooth_without_rfkill_reads_stdin(self) -> None:
+        """Like the original: without an rfkill index, `cat` reads the index from stdin."""
+        shutil.rmtree(self.root / "sys/devices/serial0/bluetooth/hci0/rfkill0")
+        self.assertEqual(self.invoke("availstat", "bluetooth", stdin=b"1\n")[0], "1 \n")
+        self.assertEqual(self.invoke("availstat", "bluetooth", stdin=b"")[0], "2 \n")
+
+    def test_wlan_without_known_driver_uses_path(self) -> None:
+        """Like the original: on a Flat an unknown driver gives the phy path as rfkill index."""
+        (self.root / "sys/class/ieee80211/phy0/device/uevent").write_text("DRIVER=foo\n")
+        self.assertEqual(self.invoke("availstat", "ieee80211")[0], "2 \n")
+        (self.root / "proc/device-tree/compatible").write_text(FIXTURES["compatible"]["flat"])
+        self.assertEqual(self.invoke("availstat", "ieee80211")[0], "1 \n")
+        self.assertEqual(self.invoke("enable", "ieee80211")[0], "0 \n")
+        phy = str(self.root / "sys/class/ieee80211/phy0")
+        self.assertEqual(self.system.commands[0], [rc_mod.RFKILL, "unblock", phy])
+
+    def test_unavailable_feature_is_switched_anyway(self) -> None:
+        """Like the original: enable and disable do not check whether a feature is available."""
+        self.assertEqual(self.invoke("available", "gui")[0], "0 \n")
+        self.assertEqual(self.invoke("enable", "gui")[0], "0 \n")
+        self.assertEqual(self.system.commands, [[SYSTEMCTL, "set-default", "graphical.target"]])
+        out, _, _ = self.invoke("enable", "revpi-con-can")
+        self.assertEqual(out, "dtoverlay-stub revpi-con-can\n3 \n")
+        self.assertIn(b"dtoverlay=revpi-con-can\n", self.config.read_bytes())
+
+    def test_overlay_write_failure_reports_dtoverlay_rc(self) -> None:
+        """Like the original: dtoverlay runs and decides the result even if config.txt failed."""
+        self.use_board("cm3", "connect", "real")
+        before = self.config.read_bytes()
+        out, err, _ = self.invoke("enable", "revpi-con-can", system=FakeSystem("pi"))
+        self.assertEqual(out, "dtoverlay-stub revpi-con-can\n3 \n")
+        self.assertIn("cannot write", err)
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_external_antenna_disable_always_reports_0(self) -> None:
+        """Like the original: disable reports 0 even if config.txt could not be written."""
+        self.use_board("cm5", "connect", "ant2")
+        out, err, _ = self.invoke("disable", "external-antenna", system=FakeSystem("pi"))
+        self.assertEqual(out, "0 \n")
+        self.assertIn("cannot write", err)
+        self.assertIn(b"dtparam=ant2", self.config.read_bytes())
+
+    def test_command_not_found(self) -> None:
+        """A missing program gives exit code 127 like a shell."""
+        with mock.patch.object(rc_mod.subprocess, "run", side_effect=FileNotFoundError):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(rc_mod.run(["/nonexistent/x"]).returncode, 127)
+        self.assertIn("not found", err.getvalue())
+
+    def test_subprocess_invocation(self) -> None:
+        """Programs run without a shell, with CHILD_ENV, signals as 128+n."""
+        proc = mock.Mock(returncode=-15, stdout=None)
+        with mock.patch.object(rc_mod.subprocess, "run", return_value=proc) as run:
+            self.assertEqual(rc_mod.run(["/bin/true", "a b"]).returncode, 143)
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], ["/bin/true", "a b"])
+        self.assertNotIn("shell", kwargs)
+        self.assertEqual(kwargs["env"], rc_mod.CHILD_ENV)
+        self.assertNotIn("LANG", kwargs["env"])
+
+
+class ModelTest(SysrootTestCase):
+    """RevPi model detection from the device tree, as in revpi-base-files' udev rules."""
+
+    M = rc_mod.RevPiModel
+    CASES = (
+        # compatible strings from udev/50-revpi.rules and revpi-hat-data
+        ("kunbus,revpi-core\0brcm,bcm2711\0", M.CORE),
+        ("kunbus,revpi-core-2022\0", M.CORE),
+        ("kunbus,revpi-core-s-2026\0", M.CORE),
+        ("kunbus,revpi-core-se-2022\0", M.CORE),
+        ("kunbus,revpi-connect\0brcm,bcm2837\0", M.CONNECT),
+        ("kunbus,revpi-connect-se\0brcm,bcm2711\0", M.CONNECT),
+        ("kunbus,revpi-connect4\0", M.CONNECT4),
+        ("kunbus,revpi-connect4-2026\0", M.CONNECT4),
+        (CONNECT5_COMPATIBLE, M.CONNECT5),
+        ("kunbus,revpi-connect5-can-can\0kunbus,revpi-connect5\0", M.CONNECT5),
+        ("kunbus,revpi-connect5-2026\0", M.CONNECT5),
+        ("kunbus,revpi-flat\0brcm,bcm2711\0", M.FLAT),
+        ("kunbus,revpi-flat-s-2022\0", M.FLAT_S),
+        ("kunbus,revpi-flat-s-2025\0", M.FLAT_S),
+        ("kunbus,revpi-compact\0brcm,bcm2837\0", M.COMPACT),
+        # not a known RevPi
+        ("kunbus,revpi-compact-x\0", None),
+        ("kunbus,revpi-foo\0", None),
+        ("raspberrypi,4-compute-module\0brcm,bcm2711\0", None),
+        ("foo,kunbus,revpi-core\0", None),
+        ("", None),
+    )
+
+    def setUp(self) -> None:
+        """Prepare the device tree directory."""
+        super().setUp()
+        self.file = self.root / "proc/device-tree/compatible"
+        self.file.parent.mkdir(parents=True)
+
+    def model(self) -> tuple[str | None, rc_mod.RevPiModel | None]:
+        """Return the compatible entry and model detected in the temporary SYSROOT."""
+        with mock.patch.object(rc_mod, "SYSROOT", self.root):
+            return rc_mod.revpi_compatible(), rc_mod.revpi_model()
+
+    def test_models(self) -> None:
+        """Every known compatible string maps to its family."""
+        for compatible, expected in self.CASES:
+            self.file.write_text(compatible)
+            self.assertEqual(self.model()[1], expected, repr(compatible))
+
+    def test_first_revpi_entry_wins(self) -> None:
+        """The first kunbus,revpi-* entry decides, as in the udev rule."""
+        self.file.write_text("vendor,other\0kunbus,revpi-connect5-can\0kunbus,revpi-connect5\0")
+        self.assertEqual(self.model(), ("revpi-connect5-can", self.M.CONNECT5))
+
+    def test_unreadable(self) -> None:
+        """An unreadable compatible file gives no model."""
+        self.assertEqual(self.model(), (None, None))
+
+    def test_connect_check_keeps_unreadable_quirk(self) -> None:
+        """Like the original grep: an unreadable compatible counts as a Connect on CM3/CM4S."""
+        make_device_root(self.root, cpuinfo="cm3", compatible="connect")
+        with mock.patch.object(rc_mod, "SYSROOT", self.root):
+            self.assertEqual(rc_mod.revpi_connect_rc(), 0)
+            self.file.unlink()
+            self.assertEqual(rc_mod.revpi_connect_rc(), 2)
+            self.file.write_text("kunbus,revpi-connect4\0")
+            self.assertEqual(rc_mod.revpi_connect_rc(), 0)
+            self.file.write_text("kunbus,revpi-core\0")
+            self.assertEqual(rc_mod.revpi_connect_rc(), 1)
+
+
+class AtomicWriteTest(unittest.TestCase):
+    """write_file_atomic: all-or-nothing replacement of system files."""
+
+    def setUp(self) -> None:
+        """Create a config.txt with mode 0640 in a temporary directory."""
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.path = self.dir / "config.txt"
+        self.path.write_bytes(b"original\n")
+        self.path.chmod(0o640)
+
+    def assert_untouched(self) -> None:
+        """Check that config.txt is unchanged and no temporary file is left."""
+        self.assertEqual(self.path.read_bytes(), b"original\n")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["config.txt"])
+
+    def test_replaces_content_and_keeps_mode(self) -> None:
+        """The file is replaced by a new inode with the old mode."""
+        inode = self.path.stat().st_ino
+        rc_mod.write_file_atomic(self.path, b"new\n")
+        self.assertEqual(self.path.read_bytes(), b"new\n")
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o640)
+        self.assertNotEqual(self.path.stat().st_ino, inode)
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["config.txt"])
+
+    def test_fsync_after_rename(self) -> None:
+        """After the rename, the file itself and then its directory are synced (FAT)."""
+        events = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def fsync(fd: int) -> None:
+            st = os.fstat(fd)
+            events.append(("fsync-dir" if stat.S_ISDIR(st.st_mode) else "fsync", st.st_ino))
+            real_fsync(fd)
+
+        def replace(src: str, dst: Path) -> None:
+            events.append(("replace", None))
+            real_replace(src, dst)
+
+        with (
+            mock.patch.object(rc_mod.os, "fsync", fsync),
+            mock.patch.object(rc_mod.os, "replace", replace),
+        ):
+            rc_mod.write_file_atomic(self.path, b"new\n")
+        ino = self.path.stat().st_ino
+        self.assertEqual(
+            events,
+            [
+                ("fsync", ino),
+                ("replace", None),
+                ("fsync", ino),
+                ("fsync-dir", self.dir.stat().st_ino),
+            ],
+        )
+
+    def test_error_while_writing(self) -> None:
+        """An fsync error keeps the original."""
+        with mock.patch.object(rc_mod.os, "fsync", side_effect=OSError(5, "I/O error")):
+            with self.assertRaises(OSError):
+                rc_mod.write_file_atomic(self.path, b"new\n")
+        self.assert_untouched()
+
+    def test_error_while_renaming(self) -> None:
+        """A rename error keeps the original."""
+        with mock.patch.object(rc_mod.os, "replace", side_effect=OSError(28, "No space left")):
+            with self.assertRaises(OSError):
+                rc_mod.write_file_atomic(self.path, b"new\n")
+        self.assert_untouched()
+
+    def test_error_while_copying_mode(self) -> None:
+        """A chmod error keeps the original."""
+        with mock.patch.object(rc_mod.os, "chmod", side_effect=OSError(5, "I/O error")):
+            with self.assertRaises(OSError):
+                rc_mod.write_file_atomic(self.path, b"new\n")
+        self.assert_untouched()
+
+    def test_interrupt_while_writing(self) -> None:
+        """An interrupt keeps the original."""
+        with mock.patch.object(rc_mod.os, "fsync", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                rc_mod.write_file_atomic(self.path, b"new\n")
+        self.assert_untouched()
+
+    def test_fat_rejects_chmod(self) -> None:
+        """EPERM from chmod (FAT) is ignored."""
+        with mock.patch.object(
+            rc_mod.os, "chmod", side_effect=PermissionError(1, "Operation not permitted")
+        ):
+            rc_mod.write_file_atomic(self.path, b"new\n")
+        self.assertEqual(self.path.read_bytes(), b"new\n")
+
+    def test_new_file_honours_umask(self) -> None:
+        """A new file gets the default mode reduced by the umask."""
+        new = self.dir / "new.txt"
+        old = os.umask(0o022)
+        try:
+            rc_mod.write_file_atomic(new, b"x\n")
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(new.stat().st_mode), 0o644)
+
+    def test_update_config_failure_keeps_original(self) -> None:
+        """update_config reports a failed write as False."""
+        with (
+            mock.patch.object(rc_mod, "SYSROOT", self.dir),
+            mock.patch.object(rc_mod, "config_path", return_value=self.path),
+            mock.patch.object(
+                rc_mod.os, "replace", side_effect=OSError(30, "Read-only file system")
+            ),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertFalse(rc_mod.update_config([], b"dtparam=ant2\n"))
+        self.assert_untouched()
+
+    def test_update_config_unchanged_does_not_write(self) -> None:
+        """update_config does not write an unchanged file."""
+        self.path.write_bytes(b"a=1\ndtparam=ant2\n")
+        with (
+            mock.patch.object(rc_mod, "config_path", return_value=self.path),
+            mock.patch.object(rc_mod, "write_file_atomic") as write,
+        ):
+            self.assertTrue(rc_mod.update_config(rc_mod.ANT_PATTERNS, b"dtparam=ant2\n"))
+        write.assert_not_called()
+
+
+class UsageTest(unittest.TestCase):
+    """The usage lists exactly the current (non-legacy) feature names."""
+
+    def test_usage_features(self) -> None:
+        """Every feature except the legacy names appears in the usage."""
+        listed = set(rc_mod.USAGE.split("Supported features:", 1)[1].split())
+        current = {str(f) for f in rc_mod.FeatureName} - rc_mod.LEGACY_FEATURE_NAMES
+        self.assertEqual(listed, current)
+
+    def test_legacy_names_accepted(self) -> None:
+        """Legacy names still map to the same feature as their replacement."""
+        names = rc_mod.FeatureName
+        self.assertEqual(rc_mod.FEATURES[names.PIMODBUS_MASTER].unit, "pimodbus-client")
+        self.assertEqual(rc_mod.FEATURES[names.PIMODBUS_SLAVE].unit, "pimodbus-server")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
