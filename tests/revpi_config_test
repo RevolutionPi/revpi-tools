@@ -135,10 +135,8 @@ class FakeSystem:
                 return Result(self.units.get(unit, 4))
             case "-q":
                 return Result(0 if self.nm_active else 3)
-            case "status":
-                if exists:
-                    return Result(3, f"○ {unit}.service - x\n     Loaded: loaded\n".encode())
-                return Result(4, f"Unit {unit}.service could not be found.\n".encode())
+            case "show":
+                return Result(0, b"loaded\n" if exists else b"not-found\n")
         raise AssertionError(f"unexpected systemctl {args}")
 
     def without(self, *skip: tuple[str, str]) -> list[list[str]]:
@@ -233,7 +231,7 @@ class ReferenceTest(SysrootTestCase):
         make_device_root(
             self.root, None if fw == "none" else fw, sc.get("cpuinfo"), sc.get("compat")
         )
-        out, _, code = self.invoke(*case["args"], system=FakeSystem(case["user"]))
+        out, err, code = self.invoke(*case["args"], system=FakeSystem(case["user"]))
         exp = case["expected"]
         self.assertEqual(out, exp["stdout"])
         self.assertEqual(code, exp["rc"])
@@ -241,6 +239,8 @@ class ReferenceTest(SysrootTestCase):
         if "config_after" in exp:
             actual = self.config.read_bytes().decode() if self.config.exists() else None
             self.assertEqual(actual, exp["config_after"])
+        if "deviation" in case and case["deviation"].startswith("refused"):
+            self.assertIn("not available", err)
 
 
 def _add_reference_tests() -> None:
@@ -285,7 +285,7 @@ class SideEffectTest(SysrootTestCase):
         system = FakeSystem(units=dict(DEVICE_UNITS, **{"var-log.mount": 1}))
         self.invoke("enable", "var-log.mount", system=system)
         self.assertEqual(
-            system.without(("/bin/systemctl", "status")),
+            system.without((SYSTEMCTL, "show")),
             [
                 [SYSTEMCTL, "unmask", "var-log.mount"],
                 [SYSTEMCTL, "enable", "var-log.mount"],
@@ -295,7 +295,7 @@ class SideEffectTest(SysrootTestCase):
         system = FakeSystem(units=dict(DEVICE_UNITS, **{"var-log.mount": 1}))
         self.invoke("disable", "var-log.mount", system=system)
         self.assertEqual(
-            system.without(("/bin/systemctl", "status")),
+            system.without((SYSTEMCTL, "show")),
             [
                 [SYSTEMCTL, "disable", "var-log.mount"],
                 [SYSTEMCTL, "stop", "var-log.mount"],
@@ -307,7 +307,7 @@ class SideEffectTest(SysrootTestCase):
         """The avahi feature also switches avahi-daemon.socket."""
         self.invoke("enable", "avahi")
         self.assertEqual(
-            self.system.without((SYSTEMCTL, "status")),
+            self.system.without((SYSTEMCTL, "show")),
             [
                 [SYSTEMCTL, "enable", "avahi-daemon"],
                 [SYSTEMCTL, "start", "avahi-daemon"],
@@ -317,7 +317,7 @@ class SideEffectTest(SysrootTestCase):
         )
         self.invoke("disable", "avahi")
         self.assertEqual(
-            self.system.without((SYSTEMCTL, "status")),
+            self.system.without((SYSTEMCTL, "show")),
             [
                 [SYSTEMCTL, "disable", "avahi-daemon"],
                 [SYSTEMCTL, "stop", "avahi-daemon"],
@@ -366,10 +366,154 @@ class SideEffectTest(SysrootTestCase):
         )
         self.assertNotIn([rc_mod.NMCLI, "radio", "wifi", "off"], self.system.commands)
 
+    def test_wlan_enable_without_cfg80211_reports_failure(self) -> None:
+        """Deviation: the original reported 0 although nothing was done."""
+        (self.root / "sys/module/cfg80211/parameters/ieee80211_regdom").unlink()
+        out, err, code = self.invoke("enable", "ieee80211")
+        self.assertEqual((out, code), ("1 \n", 0))
+        self.assertIn("WLAN kernel module not active", err)
+        self.assertEqual(self.system.commands, [])
+
     def test_bluetooth(self) -> None:
         """Bluetooth is switched via rfkill with the index of hci0."""
         self.assertEqual(self.invoke("enable", "bluetooth")[0], "0 \n")
         self.assertEqual(self.system.commands, [[rc_mod.RFKILL, "unblock", "0"]])
+
+    def test_bluetooth_without_hci0(self) -> None:
+        """Without hci0 every query answers 0."""
+        (self.root / "sys/class/bluetooth/hci0").unlink()
+        for verb in ("status", "available", "availstat"):
+            self.assertEqual(self.invoke(verb, "bluetooth")[0], "0 \n")
+        out, err, code = self.invoke("enable", "bluetooth")
+        self.assertEqual((out, code), ("1 \n", 0))
+        self.assertIn("not available", err)
+        self.assertEqual(self.system.commands, [])
+
+    def test_bluetooth_without_rfkill_does_not_read_stdin(self) -> None:
+        """Deviation: the original read stdin here (`cat` without operands).
+
+        That blocked callers that keep stdin open, such as Cockpit.
+        """
+        shutil.rmtree(self.root / "sys/devices/serial0/bluetooth/hci0/rfkill0")
+        stdin = mock.Mock()
+        stdin.buffer.read.side_effect = AssertionError("stdin must not be read")
+        for verb, expected in (("status", "0 \n"), ("available", "0 \n"), ("availstat", "2 \n")):
+            self.assertEqual(self.invoke(verb, "bluetooth", stdin=stdin)[0], expected, verb)
+        out, err, _ = self.invoke("enable", "bluetooth", stdin=stdin)
+        self.assertEqual(out, "1 \n")
+        self.assertIn("not available", err)
+        self.assertEqual(self.system.commands, [])
+        stdin.buffer.read.assert_not_called()
+        stdin.read.assert_not_called()
+
+    def test_wlan_unknown_driver_not_available(self) -> None:
+        """Deviation: on a Flat, the original used the phy path as index for unknown drivers."""
+        (self.root / "sys/class/ieee80211/phy0/device/uevent").write_text("DRIVER=foo\n")
+        self.assertEqual(self.invoke("availstat", "ieee80211")[0], "2 \n")
+        (self.root / "proc/device-tree/compatible").write_text(FIXTURES["compatible"]["flat"])
+        self.assertEqual(self.invoke("available", "ieee80211")[0], "0 \n")
+        self.assertEqual(self.invoke("availstat", "ieee80211")[0], "2 \n")
+        out, err, _ = self.invoke("enable", "ieee80211")
+        self.assertEqual(out, "1 \n")
+        self.assertIn("not available", err)
+        self.assertEqual(self.system.commands, [])
+
+    def test_wlan_without_phy_stays_in_sysroot(self) -> None:
+        """Deviation: the original read /device/uevent of the real root when there was no phy."""
+        shutil.rmtree(self.root / "sys/class/ieee80211/phy0")
+        (self.root / "proc/device-tree/compatible").write_text(FIXTURES["compatible"]["flat"])
+        seen = []
+        real_grep = rc_mod.grep_rc
+
+        def spy(path: Path, *args: Any) -> int:  # noqa: ANN401
+            seen.append(Path(path))
+            return real_grep(path, *args)
+
+        with mock.patch.object(rc_mod, "grep_rc", spy):
+            self.assertEqual(self.invoke("availstat", "ieee80211")[0], "2 \n")
+        self.assertTrue(seen)
+        self.assertTrue(all(p.is_relative_to(self.root) for p in seen), seen)
+
+    def test_refused_feature_runs_nothing(self) -> None:
+        """Unavailable features are refused without side effects."""
+        before = self.config.read_bytes()
+        out, err, code = self.invoke("enable", "revpi-con-can", "teamviewer-revpi", "gui")
+        self.assertEqual((out, code), ("1 1 1 \n", 0))
+        self.assertEqual(err.count("not available"), 3)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertTrue(all(c[1] == "show" for c in self.system.commands))
+
+    def test_refused_feature_in_the_middle(self) -> None:
+        """A refused feature does not stop the following ones."""
+        out, err, code = self.invoke("enable", "ssh", "gui", "avahi")
+        self.assertEqual((out, code), ("0 1 0 \n", 0))
+        self.assertEqual(err.count("not available"), 1)
+        changes = [
+            c[1:] for c in self.system.commands if c[1] not in ("show", "is-enabled", "get-default")
+        ]
+        self.assertEqual(changes[0], ["enable", "ssh"])
+        self.assertIn(["enable", "avahi-daemon"], changes)
+        self.assertFalse(any("graphical.target" in c for c in changes))
+
+    def test_disable_unavailable_removes_config_lines(self) -> None:
+        """Deviation: disable of an unavailable feature only cleans up config.txt."""
+        cases = [
+            ("revpi-con-can", "cm5", "con_variants", b"dtoverlay=other\n"),
+            ("external-antenna", "cm3", "ant_multi", None),
+        ]
+        for feature, cpuinfo, config, after in cases:
+            self.use_board(cpuinfo, "connect", config)
+            self.assertEqual(self.invoke("available", feature)[0], "0 \n", feature)
+            out, err, _ = self.invoke("disable", feature)
+            self.assertEqual(out, "0 \n", feature)
+            self.assertNotIn("not available", err)
+            self.assertEqual(self.system.commands, [], feature)
+            if after is not None:
+                self.assertEqual(self.config.read_bytes(), after)
+            self.assertNotIn(b"dtoverlay=revpi-con-can", self.config.read_bytes())
+            self.assertNotIn(b"dtparam=ant2\n", self.config.read_bytes())
+            out, err, _ = self.invoke("enable", feature)
+            self.assertEqual(out, "1 \n", feature)
+            self.assertIn("not available", err)
+
+    def test_disable_unavailable_write_failure(self) -> None:
+        """A failed cleanup of config.txt is reported as 1."""
+        self.use_board("cm5", "connect", "con")
+        before = self.config.read_bytes()
+        out, err, _ = self.invoke("disable", "revpi-con-can", system=FakeSystem("pi"))
+        self.assertEqual(out, "1 \n")
+        self.assertIn("cannot write", err)
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_disable_unavailable_service_is_refused(self) -> None:
+        """Features without config.txt lines are still refused."""
+        out, err, _ = self.invoke("disable", "gui", "teamviewer-revpi")
+        self.assertEqual(out, "1 1 \n")
+        self.assertEqual(err.count("not available"), 2)
+        self.assertTrue(all(c[1] == "show" for c in self.system.commands))
+
+    def test_service_availability_uses_load_state(self) -> None:
+        """Only LoadState=not-found makes a service unavailable, not text in its journal."""
+        for load_state, expected in (
+            (b"loaded\n", "1 \n"),
+            (b"masked\n", "1 \n"),
+            (b"not-found\n", "0 \n"),
+        ):
+            system = FakeSystem()
+
+            def systemctl(args: list[str], load_state: bytes = load_state) -> rc_mod.CommandResult:
+                if args[0] == "status":  # what the original grepped
+                    journal = b"sshd-session[1]: Invalid user not-found from 192.0.2.1\n"
+                    return rc_mod.CommandResult(0, b"Loaded: loaded\n" + journal)
+                return rc_mod.CommandResult(0, load_state)
+
+            system._systemctl = systemctl
+            with self.subTest(load_state=load_state):
+                self.assertEqual(self.invoke("available", "ssh", system=system)[0], expected)
+                self.assertEqual(
+                    system.commands,
+                    [[SYSTEMCTL, "show", "--property=LoadState", "--value", "ssh"]],
+                )
 
     def use_board(self, cpuinfo: str, compatible: str, config: str) -> None:
         """Switch the fake device to another board, compatible string and config.txt."""
@@ -377,68 +521,31 @@ class SideEffectTest(SysrootTestCase):
         (self.root / "proc/device-tree/compatible").write_text(FIXTURES["compatible"][compatible])
         self.config.write_text(FIXTURES["config"][config])
 
+    def test_overlay_write_failure_skips_dtoverlay(self) -> None:
+        """Deviation: the original ran dtoverlay even if config.txt was not written."""
+        for verb, config in (("enable", "real"), ("disable", "con")):
+            self.use_board("cm3", "connect", config)
+            before = self.config.read_bytes()
+            out, err, code = self.invoke(verb, "revpi-con-can", system=FakeSystem("pi"))
+            self.assertEqual((out, code), ("1 \n", 0), verb)
+            self.assertIn("cannot write", err)
+            self.assertEqual(self.config.read_bytes(), before)
+            self.assertNotIn(rc_mod.DTOVERLAY, [c[0] for c in self.system.commands])
+
     def test_overlay_unchanged_config_runs_dtoverlay(self) -> None:
         """An unchanged config.txt is not written; dtoverlay still runs."""
         self.use_board("cm3", "connect", "con")
         out, _, _ = self.invoke("enable", "revpi-con-can", system=FakeSystem("pi"))
         self.assertEqual(out, "dtoverlay-stub revpi-con-can\n3 \n")
 
-    def test_wlan_enable_without_cfg80211_reports_success(self) -> None:
-        """Like the original: 0 is printed although nothing was done."""
-        (self.root / "sys/module/cfg80211/parameters/ieee80211_regdom").unlink()
-        out, err, code = self.invoke("enable", "ieee80211")
-        self.assertEqual((out, code), ("0 \n", 0))
-        self.assertIn("WLAN kernel module not active", err)
-        self.assertEqual(self.system.commands, [])
-
-    def test_bluetooth_without_hci0(self) -> None:
-        """Like the original: without hci0 every command answers 0 and does nothing."""
-        (self.root / "sys/class/bluetooth/hci0").unlink()
-        for verb in ("status", "available", "availstat", "enable", "disable"):
-            self.assertEqual(self.invoke(verb, "bluetooth")[0], "0 \n", verb)
-        self.assertEqual(self.system.commands, [])
-
-    def test_bluetooth_without_rfkill_reads_stdin(self) -> None:
-        """Like the original: without an rfkill index, `cat` reads the index from stdin."""
-        shutil.rmtree(self.root / "sys/devices/serial0/bluetooth/hci0/rfkill0")
-        self.assertEqual(self.invoke("availstat", "bluetooth", stdin=b"1\n")[0], "1 \n")
-        self.assertEqual(self.invoke("availstat", "bluetooth", stdin=b"")[0], "2 \n")
-
-    def test_wlan_without_known_driver_uses_path(self) -> None:
-        """Like the original: on a Flat an unknown driver gives the phy path as rfkill index."""
-        (self.root / "sys/class/ieee80211/phy0/device/uevent").write_text("DRIVER=foo\n")
-        self.assertEqual(self.invoke("availstat", "ieee80211")[0], "2 \n")
-        (self.root / "proc/device-tree/compatible").write_text(FIXTURES["compatible"]["flat"])
-        self.assertEqual(self.invoke("availstat", "ieee80211")[0], "1 \n")
-        self.assertEqual(self.invoke("enable", "ieee80211")[0], "0 \n")
-        phy = str(self.root / "sys/class/ieee80211/phy0")
-        self.assertEqual(self.system.commands[0], [rc_mod.RFKILL, "unblock", phy])
-
-    def test_unavailable_feature_is_switched_anyway(self) -> None:
-        """Like the original: enable and disable do not check whether a feature is available."""
-        self.assertEqual(self.invoke("available", "gui")[0], "0 \n")
-        self.assertEqual(self.invoke("enable", "gui")[0], "0 \n")
-        self.assertEqual(self.system.commands, [[SYSTEMCTL, "set-default", "graphical.target"]])
-        out, _, _ = self.invoke("enable", "revpi-con-can")
-        self.assertEqual(out, "dtoverlay-stub revpi-con-can\n3 \n")
-        self.assertIn(b"dtoverlay=revpi-con-can\n", self.config.read_bytes())
-
-    def test_overlay_write_failure_reports_dtoverlay_rc(self) -> None:
-        """Like the original: dtoverlay runs and decides the result even if config.txt failed."""
-        self.use_board("cm3", "connect", "real")
-        before = self.config.read_bytes()
-        out, err, _ = self.invoke("enable", "revpi-con-can", system=FakeSystem("pi"))
-        self.assertEqual(out, "dtoverlay-stub revpi-con-can\n3 \n")
-        self.assertIn("cannot write", err)
-        self.assertEqual(self.config.read_bytes(), before)
-
-    def test_external_antenna_disable_always_reports_0(self) -> None:
-        """Like the original: disable reports 0 even if config.txt could not be written."""
+    def test_external_antenna_disable_write_failure(self) -> None:
+        """Deviation: the original always reported 0 for disable."""
         self.use_board("cm5", "connect", "ant2")
         out, err, _ = self.invoke("disable", "external-antenna", system=FakeSystem("pi"))
-        self.assertEqual(out, "0 \n")
+        self.assertEqual(out, "1 \n")
         self.assertIn("cannot write", err)
-        self.assertIn(b"dtparam=ant2", self.config.read_bytes())
+        self.assertEqual(self.invoke("disable", "external-antenna")[0], "0 \n")
+        self.assertNotIn(b"ant2", self.config.read_bytes())
 
     def test_command_not_found(self) -> None:
         """A missing program gives exit code 127 like a shell."""

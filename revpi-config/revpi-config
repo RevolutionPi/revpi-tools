@@ -45,8 +45,6 @@ Supported features: gui revpi-con-can
                     external-antenna
 """
 
-NOT_FOUND_RE = re.compile(rb"not(-| be )found")
-
 
 class Action(StrEnum):
     """Command given as the first argument."""
@@ -92,6 +90,7 @@ class BoardType(IntEnum):
 
     CM1 = 0x06
     CM3 = 0x0A
+    CM3P = 0x10  # CM3+, e.g. in the RevPi Connect+
     CM4 = 0x14
     CM4S = 0x15
     CM5 = 0x18
@@ -398,8 +397,11 @@ def is_cm_with_wifi() -> bool:
 
 
 def revpi_connect_rc() -> int:
-    """Exit code of the original `is_revpi_connect` (CM3 or CM4S plus compatible string)."""
-    if board_type() not in (BoardType.CM3, BoardType.CM4S):
+    """Exit code of `is_revpi_connect` (CM3, CM3+ or CM4S plus compatible string).
+
+    The original did not know the CM3+ of the RevPi Connect+.
+    """
+    if board_type() not in (BoardType.CM3, BoardType.CM3P, BoardType.CM4S):
         return 1
     compatible = revpi_compatible()
     if compatible is None:
@@ -426,6 +428,10 @@ class Feature(ABC):
     def is_available(self) -> bool:
         """Return True if the feature can be used on this device."""
 
+    def remove_setting(self) -> int | None:
+        """Remove the persistent setting only; None if the feature has none to clean up."""
+        return None
+
     def run(self, action: Action, name: str) -> int:
         """Execute *action* and return the value printed on stdout."""
         match action:
@@ -435,10 +441,19 @@ class Feature(ABC):
                 return int(self.is_available())
             case Action.AVAILSTAT:
                 return self.status() if self.is_available() else 2
-            case Action.ENABLE:
-                return self.enable()
-            case Action.DISABLE:
-                return self.disable()
+            case Action.ENABLE | Action.DISABLE:
+                if not self.is_available():
+                    # Leftover config.txt lines of an unavailable feature can still be removed.
+                    if action is Action.DISABLE and (rc := self.remove_setting()) is not None:
+                        return rc
+                    return refuse(action, name)
+                return self.enable() if action is Action.ENABLE else self.disable()
+
+
+def refuse(action: Action, name: str) -> int:
+    """Report on stderr that *action* is not possible for *name* and return 1."""
+    warn(f"cannot {action} '{name}': feature is not available on this device")
+    return 1
 
 
 class GuiFeature(Feature):
@@ -473,17 +488,23 @@ class OverlayFeature(Feature):
         """Pattern for the lines of this overlay in config.txt."""
         return config_line_re("dtoverlay", self.overlay)
 
-    # Like the original, the exit code of dtoverlay is reported even if
-    # config.txt could not be written.
+    # Unlike the original, a failed config.txt update is an error and the
+    # overlay is not changed at runtime, so the state survives a reboot.
     def enable(self) -> int:
         """Add the overlay to config.txt and load it at runtime."""
-        update_config([self.pattern], f"dtoverlay={self.overlay}\n".encode())
+        if not update_config([self.pattern], f"dtoverlay={self.overlay}\n".encode()):
+            return 1
         return run([DTOVERLAY, self.overlay]).returncode
 
     def disable(self) -> int:
         """Remove the overlay from config.txt and unload it at runtime."""
-        update_config([self.pattern])
+        if not update_config([self.pattern]):
+            return 1
         return run([DTOVERLAY, "-r", self.overlay]).returncode
+
+    def remove_setting(self) -> int:
+        """Remove the overlay from config.txt only."""
+        return 0 if update_config([self.pattern]) else 1
 
     def status(self) -> int:
         """Return 1 if config.txt contains the overlay."""
@@ -539,8 +560,14 @@ class ServiceFeature(Feature):
         return 0 if run([SYSTEMCTL, "is-enabled", self.unit], Output.DISCARD).returncode == 1 else 1
 
     def is_available(self) -> bool:
-        """Return True unless `systemctl status` reports the unit as not found."""
-        return not NOT_FOUND_RE.search(run([SYSTEMCTL, "status", self.unit], Output.MERGED).stdout)
+        """Return True unless systemd reports the unit as not found.
+
+        The original searched the output of `systemctl status` for "not found", which
+        also matched the journal lines shown there (e.g. sshd logging a login attempt
+        as user "not-found"). The LoadState property is not affected by that.
+        """
+        cmd = [SYSTEMCTL, "show", "--property=LoadState", "--value", self.unit]
+        return run(cmd, Output.STDOUT).stdout.strip() != b"not-found"
 
 
 class Radio(StrEnum):
@@ -560,8 +587,8 @@ class WirelessFeature(Feature):
         """Execute *action* via rfkill and return the value printed on stdout."""
         idx = self.rfkill_index()
         if idx is None:
-            # Bluetooth device missing: the original answers 0 to everything.
-            return 0
+            # Bluetooth device missing: the original answers 0 to every query.
+            return refuse(action, name) if action in (Action.ENABLE, Action.DISABLE) else 0
         match action:
             case Action.AVAILABLE:
                 return int(bool(idx))
@@ -570,6 +597,8 @@ class WirelessFeature(Feature):
             case Action.AVAILSTAT:
                 return self._soft_status(idx) if idx else 2
             case Action.ENABLE | Action.DISABLE:
+                if not idx:
+                    return refuse(action, name)
                 return self._switch(action, idx)
 
     def rfkill_index(self) -> str | None:
@@ -583,14 +612,17 @@ class WirelessFeature(Feature):
     @staticmethod
     def _wlan_index() -> str:
         phys = sorted(glob.glob(glob.escape(str(sysfile("sys/class/ieee80211"))) + "/*"))
-        # Like the original: without a phy this reads /device/uevent, and for an
-        # unknown driver the phy path itself is used as rfkill index.
-        idx = phys[0] if phys else ""
-        driver_re = re.compile(rb"DRIVER=(brcmfmac|mwifiex_sdio)")
-        if grep_rc(Path(idx + "/device/uevent"), driver_re) == 0:
-            rfkill = sorted(glob.glob(glob.escape(idx) + "/rfkill*"))
-            idx = rfkill[0].rpartition("/rfkill")[2] if rfkill else ""
-        return idx
+        if not phys:
+            return ""
+        # The original read /device/uevent without a phy and used the phy path
+        # as rfkill index for unknown drivers; both now mean "not available".
+        if (
+            grep_rc(Path(phys[0], "device/uevent"), re.compile(rb"DRIVER=(brcmfmac|mwifiex_sdio)"))
+            != 0
+        ):
+            return ""
+        rfkill = sorted(glob.glob(glob.escape(phys[0]) + "/rfkill*"))
+        return rfkill[0].rpartition("/rfkill")[2] if rfkill else ""
 
     @staticmethod
     def _bluetooth_index() -> str | None:
@@ -598,15 +630,13 @@ class WirelessFeature(Feature):
         if not hci.is_symlink():
             return None
         files = sorted(glob.glob(glob.escape(str(hci)) + "/rfkill*/index"))
+        # Without an rfkill index the original ran `cat` without operands and
+        # read stdin, which blocks callers that keep stdin open (Cockpit).
+        # No index now means "not available", as with an empty stdin.
         data = b""
-        if files:
-            for name in files:
-                with suppress(OSError):
-                    data += Path(name).read_bytes()
-        else:
-            # The original runs `cat` without operands here, which reads stdin.
-            with suppress(OSError, ValueError, AttributeError):
-                data = sys.stdin.buffer.read()
+        for name in files:
+            with suppress(OSError):
+                data += Path(name).read_bytes()
         return data.decode(errors="surrogateescape").rstrip("\n")
 
     @staticmethod
@@ -625,9 +655,8 @@ class WirelessFeature(Feature):
     def _switch(self, action: Action, idx: str) -> int:
         enable = action is Action.ENABLE
         if self.radio is Radio.IEEE80211 and enable and not wlan_country_ok():
-            return 0  # like the original, although nothing was done
-        # `[ "$IDX" ] && rfkill ...` in the original: 1 without an index
-        rc = run([RFKILL, "unblock" if enable else "block", idx]).returncode if idx else 1
+            return 1  # the original reported 0 here although nothing was done
+        rc = run([RFKILL, "unblock" if enable else "block", idx]).returncode
         if self.radio is Radio.IEEE80211:
             rc = set_networkmanager_wifi(enable)
         return rc
@@ -653,7 +682,7 @@ def wlan_country_ok() -> bool:
     """Return False if cfg80211 is not loaded; warn if no WLAN country is set."""
     regdom_file = sysfile("sys/module/cfg80211/parameters/ieee80211_regdom")
     if not regdom_file.is_file():
-        warn("WLAN kernel module not active. Aborting.")
+        warn("WLAN kernel module not active, cannot enable WLAN")
         return False
     with suppress(OSError):
         if regdom_file.read_bytes().rstrip(b"\n") == b"00":
@@ -696,9 +725,12 @@ class ExternalAntennaFeature(Feature):
 
     def disable(self) -> int:
         """Select the internal antenna by removing the ant1/ant2 lines."""
-        # Like the original: always 0, even if config.txt was not written.
-        update_config(ANT_PATTERNS)
-        return 0
+        # The original always returned 0 here, even if config.txt was not written.
+        return 0 if update_config(ANT_PATTERNS) else 1
+
+    def remove_setting(self) -> int:
+        """Remove the antenna lines from config.txt."""
+        return self.disable()
 
     def status(self) -> int:
         """Return 1 if config.txt selects the external antenna."""

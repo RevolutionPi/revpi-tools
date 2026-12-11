@@ -28,6 +28,11 @@ using the *availstat* command. The return value is 2 if the feature is not
 available, 1 if the feature is available and enabled and 0 if the feature is
 available but not enabled.
 
+*enable* and *disable* do not change anything for a feature that is not
+available on the device. They print 1 for it and write a message to standard
+error. As an exception, *disable* still removes leftover lines of
+*revpi-con-can* and *external-antenna* from /boot/firmware/config.txt.
+
 Revolution Pi is a set of IoT products based on the Raspberry Pi and geared
 towards industrial usage.
 
